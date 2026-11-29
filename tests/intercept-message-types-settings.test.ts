@@ -1,8 +1,9 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, beforeEach, expect, test } from "bun:test"
 import { Hono } from "hono"
 
 import type { InterceptAssistantConfig } from "~/lib/intercept/types"
 
+import { setConfigForTest } from "~/lib/config"
 import { interceptEngine } from "~/lib/intercept/engine"
 import { cloneConfig, normalizeAssistant } from "~/lib/intercept/items"
 import { DEFAULT_INTERCEPT_CONFIG } from "~/lib/intercept/types"
@@ -15,7 +16,15 @@ const app = new Hono()
 app.put("/config", handleUpdateInterceptConfig)
 app.put("/items/:id", handleEditInterceptItem)
 
-afterEach(() => interceptEngine.resetForTest())
+// The config route saves Intercept settings in the app configuration.
+beforeEach(() => {
+  setConfigForTest({})
+})
+
+afterEach(() => {
+  interceptEngine.resetForTest()
+  setConfigForTest(null)
+})
 
 function assistant(
   overrides: Partial<InterceptAssistantConfig> = {},

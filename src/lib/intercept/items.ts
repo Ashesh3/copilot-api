@@ -86,6 +86,32 @@ export function normalizeAssistant(
   }
 }
 
+/** `current` with the fields `patch` sets, normalized as the engine runs them. */
+export function mergeInterceptConfig(
+  current: InterceptConfig,
+  patch: Partial<InterceptConfig>,
+): InterceptConfig {
+  return cloneConfig({
+    ...current,
+    ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+    ...(patch.direction !== undefined ? { direction: patch.direction } : {}),
+    ...(patch.timeoutSeconds !== undefined ?
+      {
+        timeoutSeconds: Math.min(
+          3600,
+          Math.max(15, Math.round(patch.timeoutSeconds)),
+        ),
+      }
+    : {}),
+    ...(patch.timeoutAction !== undefined ?
+      { timeoutAction: patch.timeoutAction }
+    : {}),
+    filters: patch.filters ? normalizeFilters(patch.filters) : current.filters,
+    assistant:
+      patch.assistant ? normalizeAssistant(patch.assistant) : current.assistant,
+  })
+}
+
 export function summarizeItem(
   item: InterceptPendingItem,
 ): InterceptItemSummary {

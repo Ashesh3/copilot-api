@@ -30,6 +30,11 @@ export interface AppConfig {
   permissionReviewAllowAll?: boolean
   /** Live image model that serves every image request; absent means automatic. */
   imageRoutingModel?: string
+  /**
+   * Saved Intercept settings. Read through `storedInterceptSettings`, which
+   * validates them, so a bad value never invalidates this configuration.
+   */
+  intercept?: unknown
 }
 
 export const DEFAULT_PERMISSION_REVIEW_MODEL = "gpt-6-luna"
@@ -193,6 +198,8 @@ const appConfigSchema = z.looseObject({
       (value) => isValidImageRoutingModel(value) && value.trim().length > 0,
     )
     .optional(),
+  // Validated where it is read: see AppConfig.intercept.
+  intercept: z.unknown().optional(),
 })
 
 export function validateAppConfigJson(value: unknown): JsonValue {

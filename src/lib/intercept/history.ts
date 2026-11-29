@@ -42,8 +42,8 @@ defineCacheTable({
   idColumn: "id",
   ageColumn: "resolved_at_ms",
   expiresColumn: "expires_at_ms",
-  // Intercept always starts off after a restart, and turning it off ends
-  // its history.
+  // A restart ends the Intercept session (held items do not outlive the
+  // process), and turning Intercept off ends its history too.
   onOpen: (database) => {
     database.run(`DELETE FROM ${TABLE}`)
   },
