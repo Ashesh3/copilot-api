@@ -19,6 +19,8 @@ import {
 import { buildClaudeCodeEnvironment } from "./lib/claude-code-env"
 import { mergeConfigWithDefaults } from "./lib/config"
 import { resolveRequestCredential } from "./lib/credential-resolver"
+import { followSavedInterceptConfig } from "./lib/intercept/config-store"
+import { interceptEngine } from "./lib/intercept/engine"
 import { ensureModelRoutingOverridesLoaded } from "./lib/model-routing"
 import { ensureModelSettingsLoaded } from "./lib/model-settings"
 import { generateVirtualModels } from "./lib/model-suffix"
@@ -499,6 +501,15 @@ async function startServer(options: RunServerOptions): Promise<void> {
     { owner: await readStoreId(storageRuntime.storage) },
   )
   await mergeConfigWithDefaults()
+  // Saved Intercept settings apply from the first request and follow every
+  // committed change; a held item does not outlive the process, so the queue
+  // and History start empty.
+  followSavedInterceptConfig(interceptEngine)
+  const intercept = interceptEngine.getConfig()
+  if (intercept.enabled)
+    consola.info(
+      `Intercept is on (saved setting): holding ${intercept.direction === "both" ? "requests and responses" : `${intercept.direction}s`}`,
+    )
   await initializeAdminAuth()
   initSentry()
 

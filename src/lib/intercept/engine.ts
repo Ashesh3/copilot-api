@@ -49,8 +49,7 @@ import {
   cloneConfig,
   type DropStatus,
   droppedError,
-  normalizeAssistant,
-  normalizeFilters,
+  mergeInterceptConfig,
   requestStreamFlag,
   summarizeItem,
 } from "./items"
@@ -261,6 +260,16 @@ export class InterceptEngine {
     })
   }
 
+  /**
+   * Applies saved settings, as storage publishes them, when they differ from
+   * the running ones. Returns the running settings.
+   */
+  applySavedSettings(saved: InterceptConfig): InterceptConfig {
+    if (JSON.stringify(saved) === JSON.stringify(this.config))
+      return this.getConfig()
+    return this.updateConfig(saved)
+  }
+
   /** Cheap gate so transports skip all intercept work while it is off. */
   isEnabled(): boolean {
     return this.config.enabled
@@ -271,28 +280,7 @@ export class InterceptEngine {
   }
 
   updateConfig(patch: Partial<InterceptConfig>): InterceptConfig {
-    const next: InterceptConfig = {
-      ...this.config,
-      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
-      ...(patch.direction !== undefined ? { direction: patch.direction } : {}),
-      ...(patch.timeoutSeconds !== undefined ?
-        {
-          timeoutSeconds: Math.min(
-            3600,
-            Math.max(15, Math.round(patch.timeoutSeconds)),
-          ),
-        }
-      : {}),
-      ...(patch.timeoutAction !== undefined ?
-        { timeoutAction: patch.timeoutAction }
-      : {}),
-      filters:
-        patch.filters ? normalizeFilters(patch.filters) : this.config.filters,
-      assistant:
-        patch.assistant ?
-          normalizeAssistant(patch.assistant)
-        : this.config.assistant,
-    }
+    const next = mergeInterceptConfig(this.config, patch)
 
     const wasEnabled = this.config.enabled
     const assistantChanged =

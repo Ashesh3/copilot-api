@@ -1,3 +1,5 @@
+import consola from "consola"
+
 import type { SnapshotRepository } from "~/lib/storage/settings-repository"
 import type {
   Committed,
@@ -11,6 +13,20 @@ import type {
 
 import { StorageSchemaError } from "~/lib/storage/errors"
 import { normalizeSettingsJson } from "~/lib/storage/settings-repository"
+
+const publishedListeners = new Set<(snapshot: RuntimeSnapshot) => void>()
+
+/**
+ * Calls `listener` with every newer committed snapshot as it is published,
+ * however it was read: a dashboard write, a request's refresh, or a health
+ * probe. Returns a function that stops the calls.
+ */
+export function onSnapshotPublished(
+  listener: (snapshot: RuntimeSnapshot) => void,
+): () => void {
+  publishedListeners.add(listener)
+  return () => publishedListeners.delete(listener)
+}
 
 function freezeJson(value: JsonValue): JsonValue {
   if (value !== null && typeof value === "object") {
@@ -111,8 +127,17 @@ export async function initializeSnapshot(
 ): Promise<SnapshotManager> {
   let current = immutableSnapshot(await repository.loadSnapshot())
   const publish = (snapshot: RuntimeSnapshot): void => {
-    if (snapshot.revision > current.revision)
-      current = immutableSnapshot(snapshot)
+    if (snapshot.revision <= current.revision) return
+    current = immutableSnapshot(snapshot)
+    for (const listener of publishedListeners) {
+      try {
+        listener(current)
+      } catch (error) {
+        consola.warn(
+          `[storage] A settings listener failed: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+    }
   }
   return {
     get: () => current,

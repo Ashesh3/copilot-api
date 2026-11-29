@@ -858,7 +858,10 @@ consumption with bounded read-ahead.
 Read-only containers need writable mounts for `/app/data` and a temporary
 directory such as `/tmp`.
 
-Intercept is off by default, and its settings are kept in memory until restart.
+Intercept is off by default. Its settings (on or off, capture direction, hold
+time and timeout action, rules, and AI Assist) are saved in the app
+configuration in the main database and survive restarts, so a gateway restarted
+with Intercept on starts holding matching traffic again right away.
 When enabled, it holds Copilot and custom-provider inference requests, their
 upstream responses, or both, optionally only when filters on session, model,
 path, upstream, headers, or body text match. Each held item can be edited as
@@ -878,7 +881,7 @@ are shown redacted. Resolved items move to History in the cache database for
 ten minutes, or one hour when dropped, aborted, timed out, or answered with a
 non-2xx status. Turning Intercept off forwards everything it holds, including
 responses still being read, then clears History, the counters, and the AI
-Assist cache; a restart starts with all three empty.
+Assist cache; a restart ends the session too, so all three start empty.
 While a streaming request is held, or its response is read for
 review, the client's stream is opened and kept alive with SSE keep-alive
 frames, so clients and proxies do not time out while the operator decides;
