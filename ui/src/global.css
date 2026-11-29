@@ -1310,6 +1310,20 @@ body {
   color: var(--color-error);
 }
 
+/* ─── Shell: the page area under the dashboard-wide cache warning ───────── */
+
+.shell-body {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.shell-page {
+  min-height: 0;
+  flex: 1 1 0;
+}
+
 /* ─── Page fill mode: header stays put, children own their scroll regions ── */
 
 .page-fill-body {

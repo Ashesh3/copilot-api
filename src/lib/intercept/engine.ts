@@ -2,10 +2,6 @@
 import consola from "consola"
 import { randomUUID } from "node:crypto"
 
-import {
-  releaseDebugCaptureMemory,
-  reserveDebugCaptureMemory,
-} from "~/lib/debug-capture"
 import { inspectHttpError, isHTTPError } from "~/lib/error"
 import { getClientSessionId } from "~/lib/request-session"
 
@@ -45,12 +41,8 @@ import {
   responseMayMatch,
   shouldIntercept,
 } from "./filters"
-import {
-  HELD_BODY_COPIES,
-  readResponseCopy,
-  retainedBytes,
-  warnCaptureBudget,
-} from "./held-body"
+import { readResponseCopy } from "./held-body"
+import { InterceptHistory } from "./history"
 import {
   buildItem,
   cloneConfig,
@@ -130,9 +122,6 @@ export interface ReviewedSuggestion {
 /** The edit or suggestion was made for an earlier revision of the item. */
 export class StaleRevisionError extends Error {}
 
-/** Capture memory cannot hold the edited item; the edit is not applied. */
-export class CaptureBudgetError extends Error {}
-
 type PendingResolution =
   | { action: "forward"; body: string }
   | { action: "drop"; reason: string; status: DropStatus }
@@ -160,18 +149,11 @@ interface PendingSlot {
   resolve: (result: PendingResolution) => void
   timer: ReturnType<typeof setTimeout>
   cleanupAbort?: () => void
-  /** Capture memory reserved for this item; follows `retainedBytes(item)`. */
-  reservedBytes: number
   /** Autopilot covered this item's direction when it was held. */
   autopilotEligible: boolean
   assistantRun?: AssistantRun
   /** Where the current suggestion came from, for remembering what is accepted. */
   assistantMemory?: AssistantMemory
-}
-
-interface RecentEntry {
-  item: InterceptPendingItem
-  reservedBytes: number
 }
 
 export type InterceptEvent =
@@ -183,10 +165,7 @@ export type InterceptEvent =
 
 type InterceptListener = (event: InterceptEvent) => void
 
-const RECENT_ITEMS_KEPT = 60
 const TEXT_CONTENT_TYPE = /^(?:text\/|application\/(?:json|[\w.+-]+\+json)\b)/i
-const CAPTURE_FULL =
-  "Capture memory is full. Forward or drop held items, or clear history, and try again."
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -248,24 +227,12 @@ function rememberAcceptedResponse(
   )
 }
 
-/**
- * Move a capture's reservation to the bytes its held item retains. The
- * decoded text can be shorter than the bytes read (a stripped BOM), so a
- * shrink is released rather than refused. False when growth does not fit.
- */
-function resizeCaptureReservation(reserved: number, needed: number): boolean {
-  if (needed < reserved) {
-    releaseDebugCaptureMemory(reserved - needed)
-    return true
-  }
-  return reserveDebugCaptureMemory(needed - reserved)
-}
-
 export class InterceptEngine {
   private config: InterceptConfig = cloneConfig(DEFAULT_INTERCEPT_CONFIG)
   private readonly pending = new Map<string, PendingSlot>()
-  private readonly recent: Array<RecentEntry> = []
   private readonly listeners = new Set<InterceptListener>()
+  /** Resolved items, in the cache database until they expire. */
+  private readonly history: InterceptHistory
   private stats = {
     forwardedCount: 0,
     droppedCount: 0,
@@ -280,6 +247,12 @@ export class InterceptEngine {
   /** `runAssistant` is a test seam; production calls the configured model. */
   constructor(runAssistant: InterceptAssistantRunner = runInterceptAssistant) {
     this.runAssistant = runAssistant
+    this.history = new InterceptHistory(() => {
+      // Dashboards drop history items the cache removed.
+      if (this.listeners.size > 0) {
+        this.emit({ type: "snapshot", snapshot: this.getSnapshot() })
+      }
+    })
   }
 
   /** Cheap gate so transports skip all intercept work while it is off. */
@@ -324,14 +297,19 @@ export class InterceptEngine {
     // A session's results hold only for its settings and while it is on. A
     // new cache, not a cleared one, so runs still in flight cannot refill it.
     if (assistantChanged || (wasEnabled && !next.enabled)) {
-      this.assistantCache = new AssistantSessionCache()
+      this.replaceAssistantCache()
     }
 
-    // Turning Intercept off releases everything it was holding or reading.
+    // Turning Intercept off releases everything it was holding or reading,
+    // then ends the session: its history and stats go too. Items released
+    // this way are not kept, as the history they would join is gone.
     if (wasEnabled && !next.enabled) {
       this.captureAbort.abort()
       this.captureAbort = new AbortController()
       this.forwardAllPending()
+      this.history.reset()
+      this.stats = { forwardedCount: 0, droppedCount: 0, modifiedCount: 0 }
+      this.emit({ type: "snapshot", snapshot: this.getSnapshot() })
     }
 
     return this.getConfig()
@@ -344,7 +322,7 @@ export class InterceptEngine {
     return {
       config: this.getConfig(),
       pending: pendingList,
-      recent: this.recent.map((entry) => summarizeItem(entry.item)),
+      recent: this.history.list(),
       stats: {
         pendingCount: pendingList.length,
         forwardedCount: this.stats.forwardedCount,
@@ -355,10 +333,7 @@ export class InterceptEngine {
   }
 
   getItem(id: string): InterceptPendingItem | undefined {
-    return (
-      this.pending.get(id)?.item
-      ?? this.recent.find((entry) => entry.item.id === id)?.item
-    )
+    return this.pending.get(id)?.item ?? this.history.get(id)
   }
 
   subscribe(listener: InterceptListener): () => void {
@@ -378,20 +353,9 @@ export class InterceptEngine {
     }
   }
 
-  private pushRecent(entry: RecentEntry): void {
-    this.recent.unshift(entry)
-    for (const evicted of this.recent.splice(RECENT_ITEMS_KEPT)) {
-      releaseDebugCaptureMemory(evicted.reservedBytes)
-    }
-  }
-
-  /** Grow or shrink a slot's reservation; false when growth does not fit. */
-  private reserveFor(slot: PendingSlot, bytes: number): boolean {
-    const delta = bytes - slot.reservedBytes
-    if (delta > 0 && !reserveDebugCaptureMemory(delta)) return false
-    if (delta < 0) releaseDebugCaptureMemory(-delta)
-    slot.reservedBytes = bytes
-    return true
+  private replaceAssistantCache(): void {
+    this.assistantCache.discard()
+    this.assistantCache = new AssistantSessionCache()
   }
 
   private finalizeSlot(
@@ -409,7 +373,8 @@ export class InterceptEngine {
 
     const { item } = slot
     item.status = status
-    item.resolvedAt = new Date().toISOString()
+    const resolvedAtMs = Date.now()
+    item.resolvedAt = new Date(resolvedAtMs).toISOString()
     if (resolution.action === "forward") {
       item.modified = resolution.body !== item.originalBody
       this.stats.forwardedCount += 1
@@ -418,18 +383,18 @@ export class InterceptEngine {
       this.stats.droppedCount += 1
     }
 
-    this.pushRecent({ item, reservedBytes: slot.reservedBytes })
-    this.emit({ type: "resolved", id, status })
+    // The waiting request goes on whatever happens to its history entry.
     slot.resolve(resolution)
+    if (this.config.enabled) this.history.add(item, resolvedAtMs)
+    this.emit({ type: "resolved", id, status })
     return true
   }
 
   /**
    * Replace the held payload. Throws `StaleRevisionError` when `baseRevision`
-   * is not the current revision, `CanonicalEditError` for edits that cannot be
-   * written back faithfully or that change a request's `stream` mode, and
-   * `CaptureBudgetError` when the edited item does not fit in capture memory.
-   * Any suggestion or running assistant call was made for the previous
+   * is not the current revision, and `CanonicalEditError` for edits that
+   * cannot be written back faithfully or that change a request's `stream`
+   * mode. Any suggestion or running assistant call was made for the previous
    * revision, so both are discarded.
    */
   editPendingItem(
@@ -469,16 +434,6 @@ export class InterceptEngine {
         )
       }
     }
-    const reserved = this.reserveFor(
-      slot,
-      retainedBytes({
-        ...item,
-        currentBody: nextBody,
-        assistantSuggestion: undefined,
-      }),
-    )
-    if (!reserved) throw new CaptureBudgetError(CAPTURE_FULL)
-
     slot.assistantRun?.abort.abort()
     slot.assistantRun = undefined
     item.currentBody = nextBody
@@ -543,7 +498,6 @@ export class InterceptEngine {
     slot.item.assistantSuggestion = undefined
     slot.item.assistantStatus = "idle"
     slot.item.assistantError = undefined
-    this.reserveFor(slot, retainedBytes(slot.item))
     this.emit({ type: "updated", item: summarizeItem(slot.item) })
     return slot.item
   }
@@ -606,17 +560,14 @@ export class InterceptEngine {
       return
     }
     slot.assistantRun = undefined
-    const suggestion =
-      "suggestion" in outcome ?
-        { ...outcome.suggestion, revision: run.revision }
-      : undefined
-    if (
-      suggestion
-      && this.reserveFor(
-        slot,
-        retainedBytes({ ...item, assistantSuggestion: suggestion }),
+    if ("error" in outcome) {
+      item.assistantStatus = "error"
+      item.assistantError = outcome.error
+      consola.warn(
+        `[Intercept] AI Assist failed for ${itemLabel(item)}: ${outcome.error}`,
       )
-    ) {
+    } else {
+      const suggestion = { ...outcome.suggestion, revision: run.revision }
       item.assistantStatus = "ready"
       item.assistantSuggestion = suggestion
       slot.assistantMemory = run.memory
@@ -626,12 +577,6 @@ export class InterceptEngine {
         : ""
       consola.info(
         `[Intercept] AI Assist ${itemLabel(item)}: ${suggestion.operations.length} changes from ${suggestion.model} in ${(suggestion.durationMs / 1000).toFixed(1)}s${reused}`,
-      )
-    } else {
-      item.assistantStatus = "error"
-      item.assistantError = "error" in outcome ? outcome.error : CAPTURE_FULL
-      consola.warn(
-        `[Intercept] AI Assist failed for ${itemLabel(item)}: ${item.assistantError}`,
       )
     }
     this.emit({ type: "updated", item: summarizeItem(item) })
@@ -683,9 +628,7 @@ export class InterceptEngine {
   }
 
   clearRecent(): void {
-    for (const entry of this.recent.splice(0)) {
-      releaseDebugCaptureMemory(entry.reservedBytes)
-    }
+    this.history.reset()
     this.emit({ type: "snapshot", snapshot: this.getSnapshot() })
   }
 
@@ -776,12 +719,10 @@ export class InterceptEngine {
 
   private enqueueItem(
     item: InterceptPendingItem,
-    reservedBytes: number,
     signal?: AbortSignal | null,
   ): Promise<PendingResolution> {
     const { promise, resolve } = Promise.withResolvers<PendingResolution>()
     if (signal?.aborted) {
-      releaseDebugCaptureMemory(reservedBytes)
       resolve({ action: "drop", reason: "client disconnected", status: 499 })
       return promise
     }
@@ -803,7 +744,6 @@ export class InterceptEngine {
       item,
       resolve,
       timer,
-      reservedBytes,
       autopilotEligible: this.autopilotCovers(item.phase),
       cleanupAbort: () => signal?.removeEventListener("abort", onAbort),
     }
@@ -844,13 +784,6 @@ export class InterceptEngine {
     })
     if (!matches) return unchanged
 
-    const reservedBytes =
-      Buffer.byteLength(input.body, "utf8") * HELD_BODY_COPIES
-    if (!reserveDebugCaptureMemory(reservedBytes)) {
-      warnCaptureBudget(input.path)
-      return unchanged
-    }
-
     const canonical = parseCanonicalView({
       path: input.path,
       phase: "request",
@@ -870,11 +803,7 @@ export class InterceptEngine {
     )
 
     signalInterceptWait()
-    const resolution = await this.enqueueItem(
-      item,
-      reservedBytes,
-      holdSignal(input.signal),
-    )
+    const resolution = await this.enqueueItem(item, holdSignal(input.signal))
     if (resolution.action === "drop") {
       throw droppedError(resolution.reason, resolution.status)
     }
@@ -893,16 +822,16 @@ export class InterceptEngine {
 
   /**
    * Read a response that may be held. Undefined means pass it through: it
-   * cannot be held, Intercept turned off, or the client left while it was
-   * read. Reading counts against the same hold deadline as the decision that
-   * follows; a read that outlasts it follows `timeoutAction`, but only when
-   * the filters already match without the body: a response whose body might
-   * not match is passed through rather than dropped.
+   * cannot be read as text, Intercept turned off, or the client left while
+   * it was read. Reading counts against the same hold deadline as the
+   * decision that follows; a read that outlasts it follows `timeoutAction`,
+   * but only when the filters already match without the body: a response
+   * whose body might not match is passed through rather than dropped.
    */
   private async captureResponse(
     input: InterceptResponseInput,
     hold: { expiresAtMs: number; matchConfirmed: () => boolean },
-  ): Promise<{ text: string; reservedBytes: number } | undefined> {
+  ): Promise<string | undefined> {
     const turnedOff = this.captureAbort.signal
     // Operator-configured hold deadline for Intercept, not an upstream timeout.
     const deadline = new AbortController()
@@ -912,11 +841,10 @@ export class InterceptEngine {
       },
       Math.max(0, hold.expiresAtMs - Date.now()),
     )
-    let copy: Awaited<ReturnType<typeof readResponseCopy>>
+    let text: string | undefined
     try {
-      copy = await readResponseCopy(
+      text = await readResponseCopy(
         input.response,
-        input.path,
         AbortSignal.any([
           turnedOff,
           deadline.signal,
@@ -927,7 +855,7 @@ export class InterceptEngine {
       clearTimeout(timer)
     }
     if (
-      !copy
+      text === undefined
       && deadline.signal.aborted
       && !turnedOff.aborted
       && !input.signal?.aborted
@@ -940,7 +868,7 @@ export class InterceptEngine {
         504,
       )
     }
-    return copy
+    return text
   }
 
   /**
@@ -975,7 +903,7 @@ export class InterceptEngine {
     // Reading the rest of the upstream stream can take as long as the hold.
     signalInterceptWait()
     const signal = holdSignal(input.signal)
-    const copy = await this.captureResponse(
+    const text = await this.captureResponse(
       { ...input, signal },
       {
         expiresAtMs,
@@ -985,25 +913,24 @@ export class InterceptEngine {
           confirmedAtStart && responseMatchConfirmed(this.config, context),
       },
     )
-    if (!copy) return input.response
     if (
-      !shouldIntercept(this.config, { ...context, responseBody: copy.text })
+      text === undefined
+      || !shouldIntercept(this.config, { ...context, responseBody: text })
     ) {
-      releaseDebugCaptureMemory(copy.reservedBytes)
       return input.response
     }
 
     const canonical = parseCanonicalView({
       path: input.path,
       phase: "response",
-      body: copy.text,
+      body: text,
       contentType,
     })
     const item = buildItem({
       ...input,
       phase: "response",
       headers: responseHeaders,
-      body: copy.text,
+      body: text,
       model: snapshot.model ?? canonical.model,
       sessionId: snapshot.sessionId,
       canonical,
@@ -1023,20 +950,13 @@ export class InterceptEngine {
         body: snapshot.body,
       }),
     }
-    // The request context is retained with the item; reserve it as well.
-    const reservedBytes = retainedBytes(item)
-    if (!resizeCaptureReservation(copy.reservedBytes, reservedBytes)) {
-      releaseDebugCaptureMemory(copy.reservedBytes)
-      warnCaptureBudget(input.path)
-      return input.response
-    }
 
     consola.info(
       `[Intercept] Holding RESPONSE ${item.id.slice(0, 8)} ${input.response.status} ${input.path} (model=${item.model ?? "unknown"})`,
     )
 
-    const resolution = await this.enqueueItem(item, reservedBytes, signal)
-    if (resolution.action === "forward" && resolution.body === copy.text) {
+    const resolution = await this.enqueueItem(item, signal)
+    if (resolution.action === "forward" && resolution.body === text) {
       return input.response
     }
     // The original body will not be delivered; release its upstream stream.
@@ -1060,6 +980,7 @@ export class InterceptEngine {
   resetForTest(): void {
     this.dropAllPending("Test reset")
     this.clearRecent()
+    this.replaceAssistantCache()
     this.config = cloneConfig(DEFAULT_INTERCEPT_CONFIG)
     this.stats = { forwardedCount: 0, droppedCount: 0, modifiedCount: 0 }
   }

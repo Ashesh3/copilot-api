@@ -94,7 +94,7 @@ function requestFingerprint(
   }
 }
 
-export function pruneClientFallbackObservations(now = Date.now()): void {
+function pruneClientFallbackObservations(now = Date.now()): void {
   for (const [key, scope] of conversations) {
     const hasLiveCapture =
       scope.lastLogId !== undefined && captures.has(scope.lastLogId)

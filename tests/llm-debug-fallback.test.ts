@@ -1,11 +1,10 @@
 import { afterEach, beforeEach, expect, jest, test } from "bun:test"
 
 import {
-  DEBUG_CAPTURE_MEMORY_MAX_BYTES,
-  debugCaptureMemoryUsage,
-  releaseDebugCaptureMemory,
-  reserveDebugCaptureMemory,
-} from "~/lib/debug-capture"
+  closeCacheDatabase,
+  openCacheDatabase,
+  sweepCacheDatabase,
+} from "~/lib/cache-database"
 import { runWithMessagesFallbackObservation } from "~/lib/llm-debug-fallback"
 import {
   clearLlmDebugLogs,
@@ -476,19 +475,20 @@ test("clearing captures invalidates an in-flight request before its late refusal
   expect(await getLlmDebugLog(retry)).not.toHaveProperty("fallbackObservations")
 })
 
-test("does not link client retries to captures removed by memory pressure", async () => {
-  const source = scopedStart()
-  refuse(source)
-  const reserved = DEBUG_CAPTURE_MEMORY_MAX_BYTES - debugCaptureMemoryUsage()
-  expect(reserveDebugCaptureMemory(reserved)).toBe(true)
+test("does not link client retries to captures evicted by the cache size limit", async () => {
+  openCacheDatabase(null, { maxBytes: 1 })
   try {
-    start({ model: "memory-pressure" })
+    const source = scopedStart()
+    refuse(source)
+    sweepCacheDatabase()
     expect(await getLlmDebugLog(source)).toBeUndefined()
+    const retry = scopedStart(requestPayload("claude-opus-4.8"))
+    expect(await getLlmDebugLog(retry)).not.toHaveProperty(
+      "fallbackObservations",
+    )
   } finally {
-    releaseDebugCaptureMemory(reserved)
+    closeCacheDatabase()
   }
-  const retry = scopedStart(requestPayload("claude-opus-4.8"))
-  expect(await getLlmDebugLog(retry)).not.toHaveProperty("fallbackObservations")
 })
 
 test("returns defensive copies of requested target arrays in summaries", async () => {

@@ -31,7 +31,7 @@ export interface Decision {
    */
   passThrough: boolean
   originalDigest: string
-  /** The approved body, when capture memory could hold it. */
+  /** The approved body; an unchanged resend replays it as is. */
   approved?: string
   /** Undefined when not JSON or not held: such resends replay only exactly. */
   edits?: { changes: Array<JsonChange>; guards: Array<ArrayGuard> }
@@ -54,8 +54,6 @@ type Settle = (response: Response) => Promise<Response>
 
 export interface SendOwner {
   decision?: Decision
-  /** Capture memory reserved for the decision until it is replaced or ends. */
-  decisionBytes: number
   last?: SentRequest
   /** Work that must see the response the operator lets through. */
   settle: Map<object, Settle>

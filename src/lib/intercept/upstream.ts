@@ -1,9 +1,5 @@
 import type { UpstreamSendReason } from "~/lib/routing-telemetry"
 
-import {
-  releaseDebugCaptureMemory,
-  reserveDebugCaptureMemory,
-} from "~/lib/debug-capture"
 import { replaceModelFallbackResponse } from "~/lib/model-fallback"
 import { getClientSessionId } from "~/lib/request-session"
 
@@ -53,28 +49,13 @@ type TextSend = UpstreamSend & { body: string }
 /** A resend inherits the decision, or differs where the operator edited. */
 type Replay = { kind: "replay"; body: string } | { kind: "conflict" }
 
-function textBytes(text: string): number {
-  return Buffer.byteLength(text, "utf8")
-}
-
-/** Swap the owner's decision reservation; false when the new one does not fit. */
-function reserveDecision(owner: SendOwner, bytes: number): boolean {
-  if (bytes > owner.decisionBytes) {
-    if (!reserveDebugCaptureMemory(bytes - owner.decisionBytes)) return false
-  } else {
-    releaseDebugCaptureMemory(owner.decisionBytes - bytes)
-  }
-  owner.decisionBytes = bytes
-  return true
-}
-
 function recordDecision(
   owner: SendOwner,
   request: TextSend,
   outcome: { body: string; held: boolean },
 ): void {
   // Forwarding a held request unchanged loses nothing on a resend, so it is
-  // replayed like one that was never held, without reserving anything.
+  // replayed like one that was never held.
   const unchanged = !outcome.held || outcome.body === request.body
   const decision: Decision = {
     path: request.path,
@@ -84,22 +65,10 @@ function recordDecision(
     originalDigest: digestText(request.body),
   }
   if (!unchanged) {
-    // The approval outlives the held item in history, so it is reserved for
-    // as long as the logical send can resend. Without room for the body, the
-    // edit set alone replays it; without room for either, resends are
-    // reviewed again (or refused), never sent without the edits.
-    const edits = computeEdits(request.body, outcome.body)
-    const editBytes = edits ? textBytes(JSON.stringify(edits)) : 0
-    if (reserveDecision(owner, textBytes(outcome.body) + editBytes)) {
-      decision.approved = outcome.body
-      decision.edits = edits
-    } else if (edits && reserveDecision(owner, editBytes)) {
-      decision.edits = edits
-    } else {
-      reserveDecision(owner, 0)
-    }
-  } else {
-    reserveDecision(owner, 0)
+    // The approval outlives the held item, for as long as the logical send
+    // can resend: never sent without the edits.
+    decision.approved = outcome.body
+    decision.edits = computeEdits(request.body, outcome.body)
   }
   owner.decision = decision
 }
@@ -233,16 +202,8 @@ export async function interceptLogicalSend<T extends { response: Response }>(
   work: () => Promise<T>,
 ): Promise<T> {
   if (ownerStorage.getStore()) return await work()
-  const owner: SendOwner = { decisionBytes: 0, settle: new Map() }
-  let result: T
-  try {
-    result = await ownerStorage.run(owner, work)
-  } finally {
-    // Retries are over: let go of the approval before its reservation.
-    owner.decision = undefined
-    releaseDebugCaptureMemory(owner.decisionBytes)
-    owner.decisionBytes = 0
-  }
+  const owner: SendOwner = { settle: new Map() }
+  const result = await ownerStorage.run(owner, work)
   let { response } = result
   if (owner.last) response = await holdResponse(owner.last, response)
   for (const settle of owner.settle.values()) response = await settle(response)

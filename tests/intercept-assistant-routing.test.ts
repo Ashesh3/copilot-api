@@ -7,11 +7,19 @@ import type {
 } from "~/lib/intercept/types"
 import type { Model } from "~/services/copilot/get-models"
 
+import { cacheDatabase } from "~/lib/cache-database"
 import { setConfigForTest } from "~/lib/config"
-import { runInterceptAssistant } from "~/lib/intercept/assistant"
-import { AssistantSessionCache } from "~/lib/intercept/assistant-cache"
+import {
+  assistantRunScope,
+  runInterceptAssistant,
+} from "~/lib/intercept/assistant"
+import {
+  AssistantSessionCache,
+  START_KEY,
+} from "~/lib/intercept/assistant-cache"
 import { listAssistantModels } from "~/lib/intercept/assistant-model"
 import { parseCanonicalView } from "~/lib/intercept/canonical"
+import { InterceptEngine } from "~/lib/intercept/engine"
 import { INTERCEPT_ASSISTANT_KINDS } from "~/lib/intercept/types"
 import {
   setModelFallbackConfigForTest,
@@ -518,6 +526,170 @@ test("a growing conversation sends only its new messages and reuses earlier resu
   // Nothing new: no model call, every result reused.
   expect(third.reusedItemCount).toBe(2)
   expect(third.operations).toEqual(second.operations)
+})
+
+test("without its start decision a conversation is reviewed in full again", async () => {
+  const atStart: AssistantDiffOp = {
+    op: "insert_after",
+    afterId: null,
+    kind: "user",
+    content: "Be brief.",
+  }
+  const reply = JSON.stringify({ summary: "prefix", operations: [atStart] })
+  const prompts = respondInTurn([reply, reply])
+  const cache = new AssistantSessionCache()
+  const config = { ...ASSISTANT, model: "responses-model" }
+  const item = conversation([{ role: "user", content: "hello" }])
+
+  listModel()
+  await runInterceptAssistant({ item, config, cache })
+  // The start decision is lost (evicted, or its write failed); the item's is not.
+  cacheDatabase()
+    .query("DELETE FROM intercept_assist_cache WHERE entry LIKE ?")
+    .run(`%:${START_KEY}`)
+  listModel()
+  const again = await runInterceptAssistant({ item, config, cache })
+
+  expect(prompts).toHaveLength(2)
+  expect(prompts[1]).toContain("hello")
+  expect(again.reusedItemCount).toBe(0)
+  expect(again.operations).toEqual([atStart])
+})
+
+test("without its start decision, results seeded from accepted responses are still reused", async () => {
+  const prompts = respondInTurn([
+    JSON.stringify({
+      summary: "greet",
+      operations: [{ op: "edit", id: "msg-0", find: "hello", replace: "hi" }],
+    }),
+    JSON.stringify({ summary: "nothing", operations: [] }),
+  ])
+  const cache = new AssistantSessionCache()
+  const config = { ...ASSISTANT, model: "responses-model" }
+  listModel()
+  await runInterceptAssistant({
+    item: conversation([{ role: "user", content: "hello" }]),
+    config,
+    cache,
+  })
+  const grown = conversation([
+    { role: "user", content: "hello" },
+    { role: "assistant", content: "accepted answer" },
+  ])
+  // The operator accepted that answer in a response run.
+  const scope = assistantRunScope({ item: grown, config })
+  if (!scope) throw new Error("No scope")
+  cache.rememberSettled(
+    scope,
+    grown.canonical.items,
+    (entry) => entry.kind === "assistant",
+  )
+  cacheDatabase()
+    .query("DELETE FROM intercept_assist_cache WHERE entry LIKE ?")
+    .run(`%:${START_KEY}`)
+  listModel()
+  const again = await runInterceptAssistant({ item: grown, config, cache })
+
+  // The model's own result needs the lost start decision and is reviewed
+  // again; the accepted answer is not, and start insertions stay open.
+  expect(prompts).toHaveLength(2)
+  expect(prompts[1]).toContain("hello")
+  expect(prompts[1]).not.toContain("accepted answer")
+  expect(prompts[1]).not.toContain("Do not insert at the very start again")
+  expect(again.reusedItemCount).toBe(1)
+})
+
+test("a response change the operator accepted is not sent again with the next request", async () => {
+  const replies: Array<string> = []
+  const prompts = respondInTurn(replies)
+  const caches: Array<AssistantSessionCache> = []
+  const engine = new InterceptEngine((options) => {
+    if (options.cache) caches.push(options.cache)
+    return runInterceptAssistant(options)
+  })
+  const config = { ...ASSISTANT, model: "responses-model" }
+  engine.updateConfig({
+    enabled: true,
+    direction: "response",
+    assistant: config,
+  })
+  try {
+    const { promise: queued, resolve } = Promise.withResolvers<string>()
+    const unsubscribe = engine.subscribe((event) => {
+      if (event.type === "queued") resolve(event.item.id)
+    })
+    const held = engine.interceptResponse({
+      method: "POST",
+      path: "/chat/completions",
+      url: "https://api.githubcopilot.com/chat/completions",
+      upstream: "copilot",
+      response: Response.json({
+        id: "chatcmpl-1",
+        object: "chat.completion",
+        model: "client-model",
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: "original answer" },
+            finish_reason: "stop",
+          },
+        ],
+      }),
+      requestSnapshot: {
+        method: "POST",
+        path: "/chat/completions",
+        model: "client-model",
+        body: JSON.stringify({
+          model: "client-model",
+          messages: [{ role: "user", content: "hello" }],
+        }),
+        headers: {},
+        sessionId: "conversation-1",
+      },
+    })
+    const id = await queued
+    unsubscribe()
+    const answer = engine
+      .getItem(id)
+      ?.canonical.items.find((entry) => entry.kind === "assistant")
+    replies.push(
+      JSON.stringify({
+        summary: "rewrite",
+        operations: [
+          { op: "replace", id: answer?.id, content: "accepted answer" },
+        ],
+      }),
+    )
+    listModel()
+    const suggested = await engine.triggerAssistant(id)
+    const suggestion = suggested?.assistantSuggestion
+    if (!suggestion) throw new Error("No suggestion")
+    engine.applyAssistantDiff(id, {
+      suggestionId: suggestion.id,
+      revision: suggestion.revision,
+    })
+    engine.forwardItem(id)
+    await held
+
+    replies.push(JSON.stringify({ summary: "nothing", operations: [] }))
+    listModel()
+    const next = await runInterceptAssistant({
+      item: conversation([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "accepted answer" },
+        { role: "user", content: "next question" },
+      ]),
+      config,
+      cache: caches[0],
+    })
+
+    expect(prompts).toHaveLength(2)
+    expect(prompts[1]).toContain("next question")
+    expect(prompts[1]).not.toContain("accepted answer")
+    expect(next.reusedItemCount).toBe(1)
+  } finally {
+    engine.resetForTest()
+  }
 })
 
 test("message types limit what the model sees and may insert", async () => {

@@ -573,7 +573,7 @@ export default function InterceptScreen() {
           <EmptyState
             icon={<RadioIcon />}
             title="No history yet"
-            description="Forwarded and dropped items appear here, with the edits you made."
+            description="Forwarded and dropped items appear here, with the edits you made. They are kept for 10 minutes (failures for 1 hour) and cleared when Intercept is turned off."
           />
         </section>
       )

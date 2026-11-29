@@ -3,29 +3,9 @@ import { expect, spyOn, test } from "bun:test"
 import {
   captureDebugResponseBody,
   tapDebugResponse,
-  DEBUG_CAPTURE_MEMORY_MAX_BYTES,
-  debugCaptureMemoryUsage,
-  reserveDebugCaptureMemory,
-  releaseDebugCaptureMemory,
   rawDebugCapture,
 } from "../src/lib/debug-capture"
 import { DebugCaptureBuffer } from "../src/lib/debug-capture-buffer"
-
-test("allows a shared one-GiB capture reservation but rejects the next byte", () => {
-  const baseline = debugCaptureMemoryUsage()
-  const available = 1024 * 1024 * 1024 - baseline
-  const reserved = reserveDebugCaptureMemory(available)
-  try {
-    expect(reserved).toBe(true)
-    expect(debugCaptureMemoryUsage()).toBe(1024 * 1024 * 1024)
-    expect(reserveDebugCaptureMemory(1)).toBe(false)
-    expect(reserveDebugCaptureMemory(1024 * 1024 * 1024 + 1)).toBe(false)
-  } finally {
-    if (reserved) releaseDebugCaptureMemory(available)
-  }
-  expect(debugCaptureMemoryUsage()).toBe(baseline)
-  expect(reserveDebugCaptureMemory(1024 * 1024 * 1024 + 1)).toBe(false)
-})
 
 test("retains exact structured credentials, literal echoes, headers and URL", () => {
   const body =
@@ -148,71 +128,15 @@ test("response capture preserves a BOM and split multibyte text", async () => {
   expect(Array.from(new Uint8Array(clientBytes))).toEqual(Array.from(bytes))
 })
 
-test("concurrent stalled capture buffers obey one shared memory budget and release on abort", async () => {
-  const captures: Array<Promise<unknown>> = []
-  const aborts: Array<AbortController> = []
-  const clients: Array<{ cancel(): Promise<void> }> = []
-  let omitted = 0
-  const chunk = new Uint8Array(256 * 1024)
-  const baseline = debugCaptureMemoryUsage()
-  try {
-    for (let index = 0; index < 24; index++) {
-      const abort = new AbortController()
-      aborts.push(abort)
-      const response = new Response(
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(chunk)
-          },
-        }),
-      )
-      const tapped = tapDebugResponse(response, abort.signal)
-      captures.push(
-        tapped.capture.then(
-          (capture) => {
-            if (capture.omittedReason === "queue-pressure") omitted++
-          },
-          () => undefined,
-        ),
-      )
-      const clientStream = tapped.response
-        .body as ReadableStream<Uint8Array> | null
-      const reader = clientStream?.getReader()
-      if (!reader) throw new Error("Expected client stream")
-      clients.push(reader)
-      expect((await reader.read()).value?.byteLength).toBe(chunk.byteLength)
-      await new Promise((resolve) => setTimeout(resolve, 0))
-      expect(debugCaptureMemoryUsage()).toBeLessThanOrEqual(
-        DEBUG_CAPTURE_MEMORY_MAX_BYTES,
-      )
-    }
-    expect(omitted).toBe(0)
-    expect(debugCaptureMemoryUsage()).toBeGreaterThan(baseline)
-  } finally {
-    for (const abort of aborts) abort.abort()
-    for (const client of clients) void client.cancel()
-    await Promise.all(captures)
-  }
-  expect(debugCaptureMemoryUsage()).toBe(baseline)
-})
-
-test("spills large responses when memory is occupied without dropping raw bytes", async () => {
-  const baseline = debugCaptureMemoryUsage()
-  const reservation = DEBUG_CAPTURE_MEMORY_MAX_BYTES - baseline
-  expect(reserveDebugCaptureMemory(reservation)).toBe(true)
+test("spills large responses to a temporary file without dropping raw bytes", async () => {
   const body = "data: " + "x".repeat(20 * 1024 * 1024) + "\r\n\r\n"
-  try {
-    const { response, capture } = tapDebugResponse(new Response(body))
-    expect((await response.text()) === body).toBe(true)
-    const result = await capture
-    expect(result.body === body).toBe(true)
-    expect(result.bodyBytes).toBe(Buffer.byteLength(body))
-    expect(result.bodyBytesComplete).toBe(true)
-    expect(result.omittedReason).toBeUndefined()
-  } finally {
-    releaseDebugCaptureMemory(reservation)
-  }
-  expect(debugCaptureMemoryUsage()).toBe(baseline)
+  const { response, capture } = tapDebugResponse(new Response(body))
+  expect((await response.text()) === body).toBe(true)
+  const result = await capture
+  expect(result.body === body).toBe(true)
+  expect(result.bodyBytes).toBe(Buffer.byteLength(body))
+  expect(result.bodyBytesComplete).toBe(true)
+  expect(result.omittedReason).toBeUndefined()
 })
 
 test("read failures retain the observed prefix and lower-bound byte count", async () => {
@@ -241,31 +165,6 @@ test("read failures retain the observed prefix and lower-bound byte count", asyn
       omittedReason: "read-error",
     },
   })
-})
-
-test("response capture releases shared reservations on read failure and successful completion", async () => {
-  const baseline = debugCaptureMemoryUsage()
-  const chunk = new TextEncoder().encode('{"ok":true}')
-  const controller = {
-    value: undefined as ReadableStreamDefaultController<Uint8Array> | undefined,
-  }
-  const response = new Response(
-    new ReadableStream<Uint8Array>({
-      start(value) {
-        controller.value = value
-        value.enqueue(chunk)
-      },
-    }),
-  )
-  const capture = captureDebugResponseBody(response).catch(() => undefined)
-  await new Promise((resolve) => setTimeout(resolve, 0))
-  expect(debugCaptureMemoryUsage()).toBeGreaterThan(baseline)
-  controller.value?.error(new Error("synthetic read failure"))
-  await capture
-  expect(debugCaptureMemoryUsage()).toBe(baseline)
-  const completed = await captureDebugResponseBody(new Response(chunk))
-  expect(completed.body).toBe('{"ok":true}')
-  expect(debugCaptureMemoryUsage()).toBe(baseline)
 })
 
 test("stalled capture storage stops diagnostics and resumes client bytes", async () => {

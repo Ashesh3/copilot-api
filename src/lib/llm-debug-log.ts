@@ -1,17 +1,22 @@
+import type { Database } from "bun:sqlite"
+
+import consola from "consola"
 import { randomUUID } from "node:crypto"
 
 import type { ModelFallbackDebugInfo } from "~/lib/model-fallback"
 
 import {
-  rawDebugCapture,
-  DEBUG_CAPTURE_MEMORY_MAX_BYTES,
-  reserveDebugCaptureMemory,
-  releaseDebugCaptureMemory,
-  type CapturedBody,
-} from "~/lib/debug-capture"
+  cacheDatabase,
+  defineCacheTable,
+  noteCacheWrite,
+  packJson,
+  packText,
+  tryCacheWrite,
+  unpackText,
+} from "~/lib/cache-database"
+import { rawDebugCapture, type CapturedBody } from "~/lib/debug-capture"
 import {
   clearClientFallbackObservations,
-  pruneClientFallbackObservations,
   recordClientFallbackRefusal,
   releaseClientFallbackCapture,
 } from "~/lib/llm-debug-client-fallback"
@@ -21,6 +26,7 @@ import {
   type LlmDebugFallbackObservation,
 } from "~/lib/llm-debug-fallback"
 import { hasFailedLlmDebugResponse } from "~/lib/llm-debug-outcome"
+import { decodeStoredEntry, decodeStoredSummary } from "~/lib/llm-debug-stored"
 
 import {
   readDescriptorSnapshotValue,
@@ -107,10 +113,6 @@ export interface LlmDebugLogSummary {
 }
 
 export interface LlmDebugLogListResponse {
-  capacity: {
-    droppedCaptures: number
-    evictedCaptures: number
-  }
   count: number
   entries: Array<LlmDebugLogSummary>
   generatedAt: string
@@ -136,136 +138,175 @@ interface StartLlmDebugLogInput {
   url: string
 }
 
-interface DebugCapture {
-  entry: LlmDebugLogEntry
-  controller: AbortController
-  bytes: number
-}
-// This store must remain independent of database, telemetry and backup state.
-const captures = new Map<string, DebugCapture>()
-const MAX_CAPTURES = 2000
-let pruneTimer: ReturnType<typeof setTimeout> | undefined
-let pruneDeadline: number | undefined
-let droppedCaptures = 0
-let evictedCaptures = 0
-
-function releaseCapture(id: string): void {
-  const capture = captures.get(id)
-  if (!capture) return
-  captures.delete(id)
-  releaseClientFallbackCapture(id)
-  releaseDebugCaptureMemory(capture.bytes)
-  capture.bytes = 0
-  capture.controller.abort()
+interface StoredCapture {
+  entry: Uint8Array
+  requestBody: Uint8Array | null
+  responseBody: Uint8Array | null
 }
 
-function evictCapture(): boolean {
-  // Prefer the oldest success; reclaim the oldest remaining entry only when
-  // there are no successful captures left. Map order is admission order.
-  for (const successfulOnly of [true, false]) {
-    for (const [id, capture] of captures) {
-      if (successfulOnly && capture.entry.status !== "complete") continue
-      evictedCaptures = Math.min(Number.MAX_SAFE_INTEGER, evictedCaptures + 1)
-      releaseCapture(id)
-      return true
-    }
-  }
-  return false
+const TABLE = "llm_debug_captures"
+
+const INTERRUPTED_ERROR: LlmDebugLogError = {
+  message: "The gateway stopped before this request finished.",
+  name: "Error",
 }
 
-function recordDroppedCapture(): void {
-  droppedCaptures = Math.min(Number.MAX_SAFE_INTEGER, droppedCaptures + 1)
+/** Pending rows converted per transaction when a database opens. */
+const INTERRUPT_BATCH = 100
+/** Expired rows deleted per statement. */
+const EXPIRY_BATCH = 1000
+
+interface PendingRow {
+  row: number
+  id: string
+  entry: Uint8Array
+  summary: Uint8Array
 }
 
-function captureDeadline(entry: LlmDebugLogEntry): number {
+/**
+ * Abort controllers of pending captures, the only in-process state. Entries,
+ * summaries and bodies live compressed in the cache database, which is never
+ * part of the main database, telemetry or backups.
+ */
+const liveCaptures = new Map<string, AbortController>()
+
+defineCacheTable({
+  name: TABLE,
+  schema: [
+    `CREATE TABLE ${TABLE} (id TEXT PRIMARY KEY, started_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, status TEXT NOT NULL, entry BLOB NOT NULL, summary BLOB NOT NULL, request_body BLOB, response_body BLOB)`,
+    `CREATE INDEX ${TABLE}_order ON ${TABLE} (started_at_ms DESC, id DESC)`,
+    `CREATE INDEX ${TABLE}_expiry ON ${TABLE} (expires_at_ms)`,
+    `CREATE INDEX ${TABLE}_pending ON ${TABLE} (status) WHERE status = 'pending'`,
+  ],
+  idColumn: "id",
+  ageColumn: "started_at_ms",
+  expiresColumn: "expires_at_ms",
+  onOpen: interruptPendingCaptures,
+  onRemoved: releaseCaptures,
+})
+
+/** Successful captures stay 10 minutes from request start, all others 1 hour. */
+function captureExpiry(
+  startedAtMs: number,
+  status: LlmDebugLogEntry["status"],
+): number {
   return (
-    entry.startedAtMs
-    + (entry.status === "complete" ?
+    startedAtMs
+    + (status === "complete" ?
       LLM_DEBUG_HISTORY_WINDOW_MS
     : LLM_DEBUG_FAILURE_HISTORY_WINDOW_MS)
   )
 }
 
-function schedulePrune(): void {
-  let next: number | undefined
-  for (const { entry } of captures.values()) {
-    const deadline = captureDeadline(entry)
-    if (next === undefined || deadline < next) next = deadline
+/** Stops the readers of removed captures and forgets their retry correlation. */
+function releaseCaptures(ids: ReadonlyArray<string>): void {
+  for (const id of ids) {
+    releaseClientFallbackCapture(id)
+    const controller = liveCaptures.get(id)
+    liveCaptures.delete(id)
+    controller?.abort()
   }
-  if (next === pruneDeadline) return
-  if (pruneTimer !== undefined) clearTimeout(pruneTimer)
-  pruneTimer = undefined
-  pruneDeadline = next
-  if (next === undefined) return
-  pruneTimer = setTimeout(
-    () => {
-      pruneTimer = undefined
-      pruneDeadline = undefined
-      pruneCaptures()
-    },
-    Math.max(0, next - Date.now()),
+}
+
+/**
+ * Deletes expired captures before new traffic is correlated with them, so a
+ * client retry never links to a capture past its deadline between sweeps.
+ * Batched, so a large backlog after a restart is never loaded at once.
+ */
+function removeExpiredCaptures(database: Database, now: number): void {
+  const remove = database.query(
+    `DELETE FROM ${TABLE} WHERE rowid IN (SELECT rowid FROM ${TABLE} WHERE expires_at_ms <= ? LIMIT ?) RETURNING id`,
   )
-  pruneTimer.unref()
-}
-
-function pruneCaptures(now = Date.now()): void {
-  pruneClientFallbackObservations(now)
-  for (const [id, { entry }] of captures)
-    if (captureDeadline(entry) <= now) releaseCapture(id)
-  schedulePrune()
-}
-
-/** Capture readers stop on clear, TTL expiry, capacity eviction, or completion. */
-export function getLlmDebugCaptureSignal(id: string): AbortSignal {
-  pruneCaptures()
-  return captures.get(id)?.controller.signal ?? AbortSignal.abort()
-}
-
-function reserveCapture(capture: DebugCapture): boolean {
-  const { entry } = capture
-  const wasRetained = captures.get(entry.id) === capture
-  // Count retained strings as UTF-16 without serializing the raw bodies again.
-  const bytes =
-    ((entry.request.body?.length ?? 0) + (entry.response?.body?.length ?? 0))
-      * 2
-    + JSON.stringify({
-      ...entry,
-      request: { ...entry.request, body: null },
-      ...(entry.response ?
-        { response: { ...entry.response, body: null } }
-      : {}),
-    }).length
-      * 2
-  // Replace this entry's old reservation without ever exceeding the shared cap.
-  releaseDebugCaptureMemory(capture.bytes)
-  capture.bytes = 0
-  // A capture that cannot fit alone must not evict all other useful captures.
-  if (bytes > DEBUG_CAPTURE_MEMORY_MAX_BYTES) return false
-  let reserved = reserveDebugCaptureMemory(bytes)
-  while (!reserved && evictCapture()) {
-    // A growing terminal capture participates in the same eviction priority as
-    // every other retained entry. Never resurrect it after eviction or clear.
-    if (wasRetained && captures.get(entry.id) !== capture) return false
-    reserved = reserveDebugCaptureMemory(bytes)
+  while (true) {
+    const rows = remove.all(now, EXPIRY_BATCH) as Array<{ id: string }>
+    releaseCaptures(rows.map((row) => row.id))
+    if (rows.length < EXPIRY_BATCH) return
   }
-  if (reserved) capture.bytes = bytes
-  return reserved
 }
 
-function retainTerminalCapture(capture: DebugCapture): void {
-  capture.controller.abort()
-  if (captures.get(capture.entry.id) !== capture) return
-  if (!reserveCapture(capture)) {
-    if (captures.get(capture.entry.id) === capture) {
-      recordDroppedCapture()
-      releaseCapture(capture.entry.id)
+/**
+ * Decodes a stored capture. A damaged one is deleted, so it can fail neither
+ * a dashboard read nor startup again.
+ */
+function decodeCapture<T>(
+  database: Database,
+  id: string,
+  decode: () => T,
+): T | undefined {
+  try {
+    return decode()
+  } catch (error) {
+    consola.warn(
+      `[cache] Dropping damaged LLM debug capture ${id}: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    try {
+      database.query(`DELETE FROM ${TABLE} WHERE id = ?`).run(id)
+    } catch (deleteError) {
+      consola.warn(
+        `[cache] Could not drop damaged LLM debug capture ${id}: ${deleteError instanceof Error ? deleteError.message : String(deleteError)}`,
+      )
     }
-  } else if (captures.get(capture.entry.id) !== capture) {
-    // An evicted reader may synchronously clear the store from an abort listener.
-    releaseDebugCaptureMemory(capture.bytes)
-    capture.bytes = 0
+    releaseCaptures([id])
+    return undefined
   }
-  pruneCaptures()
+}
+
+/** Captures still pending in an opened database were cut off by a restart. */
+function interruptPendingCaptures(database: Database): void {
+  // Readers recording into a replaced database have nothing left to finish.
+  releaseCaptures([...liveCaptures.keys()])
+  const now = Date.now()
+  // Expired captures are deleted, never decoded.
+  removeExpiredCaptures(database, now)
+  const select = database.query(
+    `SELECT rowid AS row, id, entry, summary FROM ${TABLE} WHERE status = 'pending' AND rowid > ? ORDER BY rowid LIMIT ?`,
+  )
+  const update = database.query(
+    `UPDATE ${TABLE} SET status = 'interrupted', entry = ?, summary = ? WHERE rowid = ?`,
+  )
+  const convert = database.transaction((rows: Array<PendingRow>) => {
+    for (const row of rows) {
+      const decoded = decodeCapture(database, row.id, () => ({
+        entry: decodeStoredEntry(row.entry),
+        summary: decodeStoredSummary(row.summary),
+      }))
+      if (!decoded) continue
+      const { entry, summary } = decoded
+      entry.status = "interrupted"
+      entry.error = { ...INTERRUPTED_ERROR }
+      entry.updatedAt = now
+      update.run(
+        packJson(entry),
+        packJson({
+          ...summary,
+          errorMessage: INTERRUPTED_ERROR.message,
+          status: "interrupted",
+        }),
+        row.row,
+      )
+    }
+  })
+  let after = 0
+  while (true) {
+    const rows = select.all(after, INTERRUPT_BATCH) as Array<PendingRow>
+    if (rows.length === 0) return
+    convert(rows)
+    after = rows.at(-1)?.row ?? after
+  }
+}
+
+/** Capture readers stop on clear, expiry, eviction, restart, or completion. */
+export function getLlmDebugCaptureSignal(id: string): AbortSignal {
+  return liveCaptures.get(id)?.signal ?? AbortSignal.abort()
+}
+
+/** Entry metadata without bodies, which are stored in their own columns. */
+function packEntry(entry: LlmDebugLogEntry): Uint8Array {
+  return packJson({
+    ...entry,
+    request: { ...entry.request, body: null },
+    ...(entry.response ? { response: { ...entry.response, body: null } } : {}),
+  })
 }
 
 function compactWhitespace(value: string): string {
@@ -494,7 +535,10 @@ export function toLlmDebugLogError(error: unknown): LlmDebugLogError {
   return normalizeError(error)
 }
 
-function toSummary(entry: LlmDebugLogEntry): LlmDebugLogSummary {
+function toSummary(
+  entry: LlmDebugLogEntry,
+  requestPreview: string,
+): LlmDebugLogSummary {
   const responseContentType = findHeader(
     entry.response?.headers,
     "content-type",
@@ -514,7 +558,7 @@ function toSummary(entry: LlmDebugLogEntry): LlmDebugLogSummary {
     path: entry.request.path,
     requestBodyBytes: entry.request.bodyBytes,
     requestId: entry.requestId,
-    requestPreview: buildRequestPreview(entry.request.body),
+    requestPreview,
     responseBodyBytes: entry.response?.bodyBytes,
     responseContentType,
     responsePreview: buildResponsePreview(entry.response?.body ?? null),
@@ -542,7 +586,10 @@ function findHeader(
 export function startLlmDebugLog(input: StartLlmDebugLogInput): string {
   const id = randomUUID()
   const startedAtMs = input.startedAtMs ?? Date.now()
-  pruneCaptures()
+  // Expired captures must not be correlated with this request's retry evidence.
+  tryCacheWrite("remove expired LLM debug captures", (database) => {
+    removeExpiredCaptures(database, Date.now())
+  })
   const body = rawDebugCapture({
     ...input.requestCapture,
     body: input.requestBody,
@@ -577,45 +624,99 @@ export function startLlmDebugLog(input: StartLlmDebugLogInput): string {
     replayable: body.body !== null && !incompleteBody(body),
     stream: inferStream(body.body),
   }
-  const capture: DebugCapture = {
-    entry,
-    controller: new AbortController(),
-    bytes: 0,
-  }
-  while (captures.size >= MAX_CAPTURES) {
-    if (!evictCapture()) break
-  }
-  if (captures.size < MAX_CAPTURES && reserveCapture(capture)) {
-    captures.set(id, capture)
-  } else {
-    recordDroppedCapture()
+  const stored = tryCacheWrite("record an LLM debug capture", (database) => {
+    const metadata = packEntry(entry)
+    const summary = packJson(toSummary(entry, buildRequestPreview(body.body)))
+    const requestBody = body.body === null ? null : packText(body.body)
+    database
+      .query(
+        `INSERT INTO ${TABLE} (id, started_at_ms, expires_at_ms, status, entry, summary, request_body) VALUES (?, ?, ?, 'pending', ?, ?, ?)`,
+      )
+      .run(
+        id,
+        startedAtMs,
+        captureExpiry(startedAtMs, "pending"),
+        metadata,
+        summary,
+        requestBody,
+      )
+    return metadata.byteLength + summary.byteLength + (requestBody?.length ?? 0)
+  })
+  if (stored === undefined) {
     releaseClientFallbackCapture(id)
-    capture.controller.abort()
+    return id
   }
-  pruneCaptures()
+  liveCaptures.set(id, new AbortController())
+  noteCacheWrite(stored)
   return id
 }
 
-function terminalCapture(
+/**
+ * Moves a pending capture to its terminal state. A capture already settled,
+ * cleared, expired or evicted stays as it is: late results never resurrect it.
+ */
+function settleCapture<T>(
   id: string,
   endedAtMs: number,
-): DebugCapture | undefined {
-  pruneCaptures(endedAtMs)
-  const capture = captures.get(id)
-  if (!capture || capture.entry.status !== "pending") return undefined
-  capture.entry.endedAt = new Date(endedAtMs).toISOString()
-  capture.entry.durationMs = endedAtMs - capture.entry.startedAtMs
-  capture.entry.updatedAt = endedAtMs
-  return capture
+  update: (entry: LlmDebugLogEntry) => T,
+): T | undefined {
+  const controller = liveCaptures.get(id)
+  liveCaptures.delete(id)
+  // An abort listener may clear the store synchronously; the read below sees it.
+  controller?.abort()
+  return tryCacheWrite("record an LLM debug capture", (database) => {
+    const now = Date.now()
+    const row = database
+      .query(
+        `SELECT entry, summary FROM ${TABLE} WHERE id = ? AND status = 'pending' AND expires_at_ms > ?`,
+      )
+      .get(id, now) as { entry: Uint8Array; summary: Uint8Array } | null
+    if (!row) return undefined
+    const decoded = decodeCapture(database, id, () => ({
+      entry: decodeStoredEntry(row.entry),
+      summary: decodeStoredSummary(row.summary),
+    }))
+    if (!decoded) return undefined
+    const { entry } = decoded
+    const { requestPreview } = decoded.summary
+    entry.endedAt = new Date(endedAtMs).toISOString()
+    entry.durationMs = endedAtMs - entry.startedAtMs
+    entry.updatedAt = endedAtMs
+    const result = update(entry)
+    const metadata = packEntry(entry)
+    const summary = packJson(toSummary(entry, requestPreview))
+    const responseBody = entry.response?.body
+    const packedResponse =
+      responseBody === null || responseBody === undefined ?
+        null
+      : packText(responseBody)
+    database
+      .query(
+        `UPDATE ${TABLE} SET status = ?, expires_at_ms = ?, entry = ?, summary = ?, response_body = ? WHERE id = ? AND status = 'pending'`,
+      )
+      .run(
+        entry.status,
+        captureExpiry(entry.startedAtMs, entry.status),
+        metadata,
+        summary,
+        packedResponse,
+        id,
+      )
+    // A request that succeeds after its 10-minute window is already expired.
+    removeExpiredCaptures(database, now)
+    noteCacheWrite(
+      metadata.byteLength + summary.byteLength + (packedResponse?.length ?? 0),
+    )
+    return result
+  })
 }
 
 function captureResponse(
   response: Omit<LlmDebugLogResponse, "bodyBytes"> & { bodyBytes?: number },
-  capture: DebugCapture,
+  entry: LlmDebugLogEntry,
 ): LlmDebugLogResponse {
   const body = rawDebugCapture(response)
-  if (incompleteBody(body) || response.bodyReadError)
-    capture.entry.replayable = false
+  if (incompleteBody(body) || response.bodyReadError) entry.replayable = false
   return {
     ...body,
     ...(response.bodyReadError ?
@@ -655,34 +756,28 @@ export function finishLlmDebugLog(
   response: Omit<LlmDebugLogResponse, "bodyBytes"> & { bodyBytes?: number },
   endedAtMs = Date.now(),
 ): void {
-  const capture = terminalCapture(id, endedAtMs)
-  if (!capture) return
-  capture.entry.response = captureResponse(response, capture)
-  capture.entry.status =
-    failedCapture(capture.entry, capture.entry.response) ? "error" : "complete"
-  if (
-    capture.entry.request.path === "/v1/messages"
-    && response.status === 200
-  ) {
-    const { observations, refused } = nativeMessagesFallbackEvidence({
-      body: capture.entry.response.body,
+  const refused = settleCapture(id, endedAtMs, (entry) => {
+    entry.response = captureResponse(response, entry)
+    entry.status = failedCapture(entry, entry.response) ? "error" : "complete"
+    if (entry.request.path !== "/v1/messages" || response.status !== 200)
+      return false
+    const evidence = nativeMessagesFallbackEvidence({
+      body: entry.response.body,
       contentType: findHeader(response.headers, "content-type") ?? "",
     })
-    if (observations.length > 0) {
-      capture.entry.fallbackObservations = [
-        ...(capture.entry.fallbackObservations ?? []),
-        ...observations,
+    if (evidence.observations.length > 0) {
+      entry.fallbackObservations = [
+        ...(entry.fallbackObservations ?? []),
+        ...evidence.observations,
       ]
     }
-    if (
-      refused
-      && observations.length === 0
-      && capture.entry.status === "complete"
-    ) {
-      recordClientFallbackRefusal(id, endedAtMs)
-    }
-  }
-  retainTerminalCapture(capture)
+    return (
+      evidence.refused
+      && evidence.observations.length === 0
+      && entry.status === "complete"
+    )
+  })
+  if (refused) recordClientFallbackRefusal(id, endedAtMs)
 }
 
 export function failLlmDebugLog(
@@ -690,24 +785,22 @@ export function failLlmDebugLog(
   error: unknown,
   endedAtMs = Date.now(),
 ): void {
-  const capture = terminalCapture(id, endedAtMs)
-  if (!capture) return
-  capture.entry.error = normalizeError(error)
-  capture.entry.status = "error"
-  retainTerminalCapture(capture)
+  settleCapture(id, endedAtMs, (entry) => {
+    entry.error = normalizeError(error)
+    entry.status = "error"
+  })
 }
 
 export function abortLlmDebugLog(
   id: string,
   options: AbortLlmDebugLogOptions,
 ): void {
-  const capture = terminalCapture(id, options.endedAtMs ?? Date.now())
-  if (!capture) return
-  capture.entry.error = normalizeError(options.error)
-  if (options.response)
-    capture.entry.response = captureResponse(options.response, capture)
-  capture.entry.status = "aborted"
-  retainTerminalCapture(capture)
+  settleCapture(id, options.endedAtMs ?? Date.now(), (entry) => {
+    entry.error = normalizeError(options.error)
+    if (options.response)
+      entry.response = captureResponse(options.response, entry)
+    entry.status = "aborted"
+  })
 }
 
 export class LlmDebugQueryError extends Error {
@@ -741,39 +834,40 @@ function decodeCursor(
   throw new LlmDebugQueryError("Invalid debug log cursor")
 }
 
-// eslint-disable-next-line @typescript-eslint/require-await -- Preserve the async public API with strictly synchronous memory access.
+// eslint-disable-next-line @typescript-eslint/require-await -- Preserve the async public API over synchronous cache database reads.
 export async function listLlmDebugLogs(
   options: { limit?: number; cursor?: string } = {},
 ): Promise<LlmDebugLogListResponse> {
-  pruneCaptures()
   if (options.limit !== undefined && !Number.isFinite(options.limit))
     throw new LlmDebugQueryError("Invalid debug log limit")
   const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 50)))
   const cursor = decodeCursor(options.cursor)
-  const all = [...captures.values()]
-    .map(({ entry }) => entry)
-    .filter(
-      (entry) =>
-        !cursor
-        || entry.startedAtMs < cursor.timestamp
-        || (entry.startedAtMs === cursor.timestamp && entry.id < cursor.id),
+  const database = cacheDatabase()
+  const after =
+    cursor ? "AND (started_at_ms < ? OR (started_at_ms = ? AND id < ?))" : ""
+  const rows = database
+    .query(
+      `SELECT id, started_at_ms AS startedAtMs, summary FROM ${TABLE} WHERE expires_at_ms > ? ${after} ORDER BY started_at_ms DESC, id DESC LIMIT ?`,
     )
-    .sort((left, right) => {
-      if (left.startedAtMs !== right.startedAtMs)
-        return right.startedAtMs - left.startedAtMs
-      if (left.id === right.id) return 0
-      return left.id < right.id ? 1 : -1
-    })
-  const page = all.slice(0, limit)
-  const entries = page.map((entry) => toSummary(entry))
+    .all(
+      Date.now(),
+      ...(cursor ? [cursor.timestamp, cursor.timestamp, cursor.id] : []),
+      limit + 1,
+    ) as Array<{ id: string; startedAtMs: number; summary: Uint8Array }>
+  const page = rows.slice(0, limit)
+  // A damaged row is dropped; the cursor still follows the rows read.
+  const entries = page.flatMap(
+    (row) =>
+      decodeCapture(database, row.id, () => [decodeStoredSummary(row.summary)])
+      ?? [],
+  )
   const last = page.at(-1)
   return {
-    capacity: { droppedCaptures, evictedCaptures },
     count: entries.length,
     entries,
     generatedAt: new Date().toISOString(),
     cursor:
-      all.length > limit && last ?
+      rows.length > limit && last ?
         Buffer.from(
           JSON.stringify({ timestamp: last.startedAtMs, id: last.id }),
         ).toString("base64url")
@@ -781,20 +875,33 @@ export async function listLlmDebugLogs(
   }
 }
 
-// eslint-disable-next-line @typescript-eslint/require-await -- Preserve the async public API with strictly synchronous memory access.
+// eslint-disable-next-line @typescript-eslint/require-await -- Preserve the async public API over synchronous cache database reads.
 export async function getLlmDebugLog(
   id: string,
 ): Promise<LlmDebugLogEntry | undefined> {
-  pruneCaptures()
-  const capture = captures.get(id)
-  return capture ? structuredClone(capture.entry) : undefined
+  const database = cacheDatabase()
+  const row = database
+    .query(
+      `SELECT entry, request_body AS requestBody, response_body AS responseBody FROM ${TABLE} WHERE id = ? AND expires_at_ms > ?`,
+    )
+    .get(id, Date.now()) as StoredCapture | null
+  if (!row) return undefined
+  return decodeCapture(database, id, () => {
+    const entry = decodeStoredEntry(row.entry)
+    entry.request.body =
+      row.requestBody === null ? null : unpackText(row.requestBody)
+    if (entry.response)
+      entry.response.body =
+        row.responseBody === null ? null : unpackText(row.responseBody)
+    return entry
+  })
 }
 
 // eslint-disable-next-line @typescript-eslint/require-await -- Clear immediately while preserving the awaitable public API.
 export async function clearLlmDebugLogs(): Promise<void> {
+  cacheDatabase().run(`DELETE FROM ${TABLE}`)
   clearClientFallbackObservations()
-  for (const id of captures.keys()) releaseCapture(id)
-  droppedCaptures = 0
-  evictedCaptures = 0
-  schedulePrune()
+  const controllers = [...liveCaptures.values()]
+  liveCaptures.clear()
+  for (const controller of controllers) controller.abort()
 }

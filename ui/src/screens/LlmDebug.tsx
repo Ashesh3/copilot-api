@@ -81,10 +81,6 @@ interface LlmDebugListResponse {
   entries: Array<LlmDebugEntry>
   cursor: string | null
   generatedAt: string
-  capacity?: {
-    evictedCaptures: number
-    droppedCaptures: number
-  }
 }
 
 type DebugRow = LlmDebugEntry & Record<string, unknown>
@@ -137,7 +133,9 @@ function statusTextStyle(
 
 function missingResponseText(status: LlmDebugEntry["status"]): string {
   if (status === "pending") return "Awaiting response…"
-  if (status === "aborted" || status === "interrupted") {
+  if (status === "interrupted")
+    return "The gateway restarted before the response completed."
+  if (status === "aborted") {
     return "The request was aborted before the response completed."
   }
   return "No response was received."
@@ -169,8 +167,6 @@ function LlmDebugListView() {
   const [isExporting, setIsExporting] = useState(false)
 
   const entries = useMemo(() => data?.entries ?? [], [data])
-  const evictedCaptures = data?.capacity?.evictedCaptures ?? 0
-  const droppedCaptures = data?.capacity?.droppedCaptures ?? 0
 
   const filtered = useMemo<Array<DebugRow>>(() => {
     const needle = query.trim().toLowerCase()
@@ -348,7 +344,7 @@ function LlmDebugListView() {
             <ConfirmButton
               label="Clear All"
               confirmTitle="Clear all debug logs?"
-              confirmDescription="This clears every captured LLM debug entry from memory. This cannot be undone."
+              confirmDescription="This deletes every captured LLM debug entry from the gateway's cache database. This cannot be undone."
               confirmActionLabel="Clear All"
               icon={<Trash2Icon />}
               onConfirm={handleClearAll}
@@ -358,29 +354,11 @@ function LlmDebugListView() {
       }
     >
       <Text type="supporting" color="secondary">
-        Captures share up to 1 GiB of server memory, with at most 2,000 entries.
-        Successful captures stay for 10 minutes and all other captures for 1
-        hour from request start, unless removed earlier to make space. At
-        capacity, the oldest successful captures are removed first, then the
-        oldest remaining captures, including failures. Captures too large to fit
-        are skipped. Clearing logs or restarting the server removes all
-        captures.
+        Captures are kept in the gateway's cache database: successful ones for
+        10 minutes and all others for 1 hour from request start. They survive a
+        gateway restart within that time; a capture cut off by a restart shows
+        as interrupted. Clear All removes them.
       </Text>
-      {evictedCaptures > 0 || droppedCaptures > 0 ?
-        <Banner
-          status="warning"
-          title="Capture capacity limit reached"
-          description={
-            <>
-              Captures removed early: {evictedCaptures}. Captures skipped:{" "}
-              {droppedCaptures}. Counts are since the last clear or server
-              restart. To stay within the capture limits, the oldest successful
-              captures are removed first, then the oldest remaining captures,
-              including failures.
-            </>
-          }
-        />
-      : null}
       {error ?
         <Banner
           status="error"

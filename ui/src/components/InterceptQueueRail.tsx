@@ -240,7 +240,7 @@ export function InterceptQueueRail({
               variant="secondary"
               icon={<Trash2Icon />}
               confirmTitle="Clear intercept history?"
-              confirmDescription="Removes resolved items from this list. Held items are not affected."
+              confirmDescription="Removes resolved items from this list now. They are otherwise kept for 10 minutes (failures for 1 hour) and cleared when Intercept is turned off. Held items are not affected."
               confirmActionLabel="Clear history"
               onConfirm={onClearHistory}
             />

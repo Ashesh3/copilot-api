@@ -663,10 +663,11 @@ Percentage edits affect new allocations only;
 dormant predeployment conversations cannot obtain retrospective ownership guarantees.
 
 The session token is an opaque secret, not gateway authentication, and the
-gateway never persists it. Ordinary logs, telemetry, and Sentry redact
-`Copilot-Session-Token`. Administrator-only LLM Debug retains the value in raw
-process-local captures. Native database downloads contain all stored secrets,
-but do not include those transient captures. Inference requires both bounded model matching and, in multi-account
+gateway never stores it in the main database. Ordinary logs, telemetry, and
+Sentry redact `Copilot-Session-Token`. Administrator-only LLM Debug retains the
+value in raw captures in the private cache database until they expire. Native
+database downloads contain all secrets stored in the main database, but never
+the cache database. Inference requires both bounded model matching and, in multi-account
 mode, bounded issuer proof for the selected account. A mismatch, unknown proof,
 malformed token, or model redirect prevents forwarding. Refresh and intent
 calls with a token require the same issuer proof and otherwise return a fixed
@@ -677,9 +678,9 @@ replay is possible.
 <!-- compatibility-contract:session-token-privacy:start -->
 | Surface | Behavior |
 | --- | --- |
-| Administrator-only LLM Debug | session token value is retained in raw capture |
+| Administrator-only LLM Debug | session token value is retained in raw captures in the private cache database until they expire |
 | Ordinary handler logs | session token value is redacted |
-| Database export | complete stored database, including secrets; transient session tokens are not persisted |
+| Database export | complete main database, including secrets; session tokens are never stored there, and the cache database is not exported |
 | Inference forwarding | multi-account mode also requires issuer proof for the selected account |
 | Token-required control plane | issuer mismatch or unknown proof is rejected locally without upstream send |
 <!-- compatibility-contract:session-token-privacy:end -->
@@ -818,20 +819,18 @@ keep their established ordinary client/log/Sentry
 controls. Header allowlisting and recursive scrubbing remain independent of
 body forwarding.
 
-Administrator-only LLM Debug stores raw request and response attempts only in
-process memory, including credentials and secret-bearing fields. Captures never enter the database or application backups. Captured
+Administrator-only LLM Debug stores raw request and response attempts in the
+gateway's cache database (`copilot-api-cache.sqlite` beside the main database),
+including credentials and secret-bearing fields. Captures never enter the main
+database, database exports, or application backups. Captured
 body text and headers are not filtered. Successful captures expire ten minutes
 after request start; failed, aborted, and interrupted captures expire after one
 hour. Explicit protocol failures inside HTTP 200 JSON or SSE responses count as
-failures. Captures and active capture buffers share a 1 GiB (1,024 MiB) reservation
-limit, and the log retains at most 2,000 entries. Capacity pressure removes the
-oldest successful captures first, then the oldest remaining captures, including
-failures. Retention windows can therefore end early at capacity. A capture too
-large to fit alone is skipped, and no single oversized capture may exceed the
-reservation limit. The dashboard reports counts
-of capacity evictions and skipped captures since its last clear or server restart.
-The reservation limit is for diagnostic data, not total server process memory.
-Restart and manual clear remove all captures.
+failures. There is no count or memory limit; when the cache database passes
+5 GB on disk, its oldest records are removed first, so retention can end early
+only then. Captures survive a restart until they expire; a capture still in
+progress when the gateway stopped is shown as interrupted. Manual clear removes
+all captures.
 Replay requires a complete eligible capture and obtains fresh credentials.
 Raw captures can contain sensitive values. Final upstream
 HTTP failure bodies retain their separate passthrough contract above.

@@ -3,6 +3,7 @@
 import { defineCommand } from "citty"
 import clipboard from "clipboardy"
 import consola from "consola"
+import { dirname, join } from "node:path"
 import invariant from "tiny-invariant"
 
 import { resolveApiKeyAuth } from "~/lib/api-key-auth-config"
@@ -10,6 +11,11 @@ import { resolveApiKeyAuth } from "~/lib/api-key-auth-config"
 import packageJson from "../package.json" with { type: "json" }
 import { getAccountsService } from "./lib/accounts-service"
 import { initializeAdminAuth } from "./lib/admin-auth"
+import {
+  CACHE_DATABASE_FILE_NAME,
+  closeCacheDatabase,
+  openCacheDatabase,
+} from "./lib/cache-database"
 import { buildClaudeCodeEnvironment } from "./lib/claude-code-env"
 import { mergeConfigWithDefaults } from "./lib/config"
 import { resolveRequestCredential } from "./lib/credential-resolver"
@@ -32,6 +38,7 @@ import {
   peekStorageRuntime,
   closeStorageRuntime,
 } from "./lib/storage/runtime"
+import { readStoreId } from "./lib/storage/runtime-status"
 import { createHistoryRuntime } from "./lib/telemetry-writer"
 import { tokenPool } from "./lib/token-pool"
 import {
@@ -476,6 +483,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   try {
     await startServer(options)
   } catch (error) {
+    closeCacheDatabase()
     await closeStorageRuntime()
     throw error
   }
@@ -483,6 +491,13 @@ export async function runServer(options: RunServerOptions): Promise<void> {
 
 async function startServer(options: RunServerOptions): Promise<void> {
   const storageRuntime = await initializeStorageRuntime()
+  // Beside the main database, which neither exports nor backs it up. A cache
+  // left by another main database (one restored or replaced in this
+  // directory) is discarded unread, since its captures hold credentials.
+  openCacheDatabase(
+    join(dirname(storageRuntime.config.path), CACHE_DATABASE_FILE_NAME),
+    { owner: await readStoreId(storageRuntime.storage) },
+  )
   await mergeConfigWithDefaults()
   await initializeAdminAuth()
   initSentry()

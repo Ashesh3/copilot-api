@@ -81,9 +81,11 @@ affected, include its exact version or digest.
   runtime-valid HTTP(S) destination and redirect. There is no SSRF destination
   policy; caller abort, timeout, byte, redirect, parsing, media, and
   per-attachment degradation limits remain.
-- LLM Debug stores bounded administrator-only captures in the selected database.
-  Credential-like headers, fields and known literals are scrubbed before queuing.
-  Diagnostic size limits never limit forwarded inference payloads.
+- LLM Debug stores raw, unscrubbed administrator-only captures, including
+  credentials, in the private cache database beside the main database until
+  they expire (10 minutes, or 1 hour for failures). Database exports and
+  backups never include that file. Captures never limit forwarded inference
+  payloads.
 - Remote Control uses short-lived, one-use, administrator/session-bound
   WebSocket tickets. Voice and Responses WebSockets authenticate before upgrade
   and recheck database authority before each new Responses/voice inference turn.
@@ -124,7 +126,7 @@ affected, include its exact version or digest.
 | ID | Status | Current resolution |
 | --- | --- | --- |
 | F-01 | Resolved | OAuth refresh no longer returns the gateway key. Opaque scoped access/refresh tokens, PKCE-bound one-use codes, compatible reusable refresh, explicit revocation, and digested persistence replaced the simulated bearer exchange. |
-| F-02 | Resolved with intentional raw compatibility channels | Dashboard authority moved to gateway-plus-password cookie sessions. Gateway credentials alone cannot access dashboard APIs; routine listings omit secrets. Explicit administrator reveal returns stored credentials, and full database download also requires the current password. Final non-empty upstream failure bodies intentionally pass through to normal clients, logs, and Sentry. Administrator-only LLM Debug retains bounded raw captures in process memory. |
+| F-02 | Resolved with intentional raw compatibility channels | Dashboard authority moved to gateway-plus-password cookie sessions. Gateway credentials alone cannot access dashboard APIs; routine listings omit secrets. Explicit administrator reveal returns stored credentials, and full database download also requires the current password. Final non-empty upstream failure bodies intentionally pass through to normal clients, logs, and Sentry. Administrator-only LLM Debug retains raw captures in the private cache database until they expire; exports and backups exclude it. |
 | F-03 | Resolved | Remote Control requires short-lived, one-use, administrator/session-bound WebSocket tickets with Origin validation. |
 | F-04 | Resolved | Metadata-free liveness and database readiness remain public. Direct Connect is disabled by default and authenticated when explicitly enabled. |
 | F-05 | Resolved | Voice WebSockets authenticate before upgrade, enforce Origin when supplied, validate protocol messages, and cancel transcription when callers disconnect. |

@@ -1,21 +1,26 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 import type { InterceptAssistantResult } from "~/lib/intercept/assistant"
+import type { AssistantSessionCache } from "~/lib/intercept/assistant-cache"
+import type { InterceptSnapshot } from "~/lib/intercept/types"
 
 import {
-  DEBUG_CAPTURE_MEMORY_MAX_BYTES,
-  debugCaptureMemoryUsage,
-  releaseDebugCaptureMemory,
-  reserveDebugCaptureMemory,
-} from "~/lib/debug-capture"
+  cacheDatabase,
+  closeCacheDatabase,
+  openCacheDatabase,
+  packJson,
+  sweepCacheDatabase,
+} from "~/lib/cache-database"
 import { LocalHTTPError } from "~/lib/error"
 import { CanonicalEditError } from "~/lib/intercept/canonical"
+import { InterceptEngine, StaleRevisionError } from "~/lib/intercept/engine"
 import {
-  CaptureBudgetError,
-  InterceptEngine,
-  StaleRevisionError,
-} from "~/lib/intercept/engine"
-import { retainedBytes } from "~/lib/intercept/held-body"
+  FAILED_HISTORY_KEPT_MS,
+  HISTORY_KEPT_MS,
+} from "~/lib/intercept/history"
 import { DEFAULT_INTERCEPT_CONFIG } from "~/lib/intercept/types"
 
 const engines: Array<InterceptEngine> = []
@@ -30,6 +35,7 @@ function newEngine(
 
 afterEach(() => {
   for (const engine of engines.splice(0)) engine.resetForTest()
+  setSystemTime()
 })
 
 function chatRequest(content: string, stream = false) {
@@ -89,76 +95,215 @@ function nextQueued(engine: InterceptEngine): Promise<string> {
   return promise
 }
 
-describe("capture memory", () => {
-  test("an edit that does not fit is refused and leaves the item unchanged", async () => {
+/** Hold one request and forward it unchanged; resolves to its id. */
+async function forwardOne(engine: InterceptEngine): Promise<string> {
+  const queued = nextQueued(engine)
+  const pending = engine.interceptRequest(chatRequest("forwarded"))
+  const id = await queued
+  engine.forwardItem(id)
+  await pending
+  return id
+}
+
+/** Makes the cache refuse history inserts or deletes; returns the undo. */
+function refuseHistory(operation: "INSERT" | "DELETE"): () => void {
+  const database = cacheDatabase()
+  database.run(
+    `CREATE TEMP TRIGGER refuse_history BEFORE ${operation} ON intercept_history BEGIN SELECT RAISE(FAIL, 'disk I/O error'); END`,
+  )
+  return () => {
+    database.run("DROP TRIGGER refuse_history")
+  }
+}
+
+function storedHistory(
+  id: string,
+): { summary: Uint8Array; item: Uint8Array } | null {
+  return cacheDatabase()
+    .query("SELECT summary, item FROM intercept_history WHERE id = ?")
+    .get(id) as { summary: Uint8Array; item: Uint8Array } | null
+}
+
+describe("history", () => {
+  const start = Date.UTC(2026, 0, 1)
+
+  test("successes are kept for 10 minutes, failures for an hour", async () => {
+    setSystemTime(start)
+    const engine = newEngine()
+    engine.updateConfig({ enabled: true, direction: "both" })
+    const forwarded = await forwardOne(engine)
+
+    let queued = nextQueued(engine)
+    const dropping = engine.interceptRequest(chatRequest("dropped"))
+    const dropped = await queued
+    engine.dropItem(dropped)
+    await dropping.catch(() => undefined)
+
+    queued = nextQueued(engine)
+    const failing = engine.interceptResponse(
+      responseInput(
+        Response.json({ error: "upstream failed" }, { status: 500 }),
+        chatRequest("hi").body,
+      ),
+    )
+    const failed = await queued
+    engine.forwardItem(failed)
+    await failing
+    const listed = () => engine.getSnapshot().recent.map((item) => item.id)
+
+    expect(listed()).toEqual([failed, dropped, forwarded])
+    setSystemTime(start + HISTORY_KEPT_MS - 1)
+    expect(listed()).toEqual([failed, dropped, forwarded])
+    setSystemTime(start + HISTORY_KEPT_MS)
+    expect(listed()).toEqual([failed, dropped])
+    expect(engine.getItem(forwarded)).toBeUndefined()
+    expect(engine.getItem(dropped)?.status).toBe("dropped")
+    expect(engine.getItem(failed)?.responseStatus).toBe(500)
+    setSystemTime(start + FAILED_HISTORY_KEPT_MS)
+    expect(listed()).toEqual([])
+  })
+
+  test("a damaged history item is dropped instead of failing the dashboard", async () => {
+    const engine = newEngine()
+    engine.updateConfig({ enabled: true, direction: "request" })
+    const damaged = await forwardOne(engine)
+    const intact = await forwardOne(engine)
+    cacheDatabase()
+      .query("UPDATE intercept_history SET summary = ?, item = ? WHERE id = ?")
+      .run(new Uint8Array([1, 2, 3]), packJson(null), damaged)
+
+    expect(engine.getSnapshot().recent.map((item) => item.id)).toEqual([intact])
+    expect(engine.getItem(damaged)).toBeUndefined()
+    expect(engine.getItem(intact)?.status).toBe("forwarded")
+  })
+
+  test("items the cache removes leave connected dashboards", async () => {
+    setSystemTime(start)
+    const engine = newEngine()
+    engine.updateConfig({ enabled: true, direction: "request" })
+    await forwardOne(engine)
+    const snapshots: Array<InterceptSnapshot> = []
+    engine.subscribe((event) => {
+      if (event.type === "snapshot") snapshots.push(event.snapshot)
+    })
+
+    sweepCacheDatabase(start + HISTORY_KEPT_MS - 1)
+    sweepCacheDatabase(start + HISTORY_KEPT_MS)
+    sweepCacheDatabase(start + HISTORY_KEPT_MS + 1)
+    expect(snapshots).toHaveLength(0)
+    await Bun.sleep(300)
+    // One snapshot, however many steps removed items.
+    expect(snapshots).toHaveLength(1)
+    expect(snapshots[0].recent).toEqual([])
+  })
+
+  test("turning Intercept off ends the session even if deleting fails", async () => {
+    const engine = newEngine()
+    engine.updateConfig({ enabled: true, direction: "request" })
+    const id = await forwardOne(engine)
+    expect(engine.getSnapshot().stats.forwardedCount).toBe(1)
+    const queued = nextQueued(engine)
+    const held = engine.interceptRequest(chatRequest("held at turn-off"))
+    const heldId = await queued
+    const snapshots: Array<InterceptSnapshot> = []
+    engine.subscribe((event) => {
+      if (event.type === "snapshot") snapshots.push(event.snapshot)
+    })
+
+    const allow = refuseHistory("DELETE")
+    try {
+      engine.updateConfig({ enabled: false })
+    } finally {
+      allow()
+    }
+
+    expect((await held).body).toBe(chatRequest("held at turn-off").body)
+    const snapshot = engine.getSnapshot()
+    expect(snapshot.recent).toEqual([])
+    expect(snapshot.stats).toEqual({
+      pendingCount: 0,
+      forwardedCount: 0,
+      droppedCount: 0,
+      modifiedCount: 0,
+    })
+    expect(engine.getItem(id)).toBeUndefined()
+    expect(snapshots.at(-1)?.recent).toEqual([])
+    // Released by the turn-off, so never stored.
+    expect(storedHistory(heldId)).toBeNull()
+  })
+
+  test("clearing history hides it even if deleting fails", async () => {
+    const engine = newEngine()
+    engine.updateConfig({ enabled: true, direction: "request" })
+    await forwardOne(engine)
+
+    const allow = refuseHistory("DELETE")
+    try {
+      engine.clearRecent()
+    } finally {
+      allow()
+    }
+
+    expect(engine.getSnapshot().recent).toEqual([])
+  })
+
+  test("a request goes on when its history entry cannot be stored", async () => {
     const engine = newEngine()
     engine.updateConfig({ enabled: true, direction: "request" })
     const queued = nextQueued(engine)
-    const pending = engine.interceptRequest(chatRequest("original"))
+    const pending = engine.interceptRequest(chatRequest("unrecorded"))
     const id = await queued
-    const filler =
-      DEBUG_CAPTURE_MEMORY_MAX_BYTES - debugCaptureMemoryUsage() - 10
-    reserveDebugCaptureMemory(filler)
+
+    const allow = refuseHistory("INSERT")
     try {
-      expect(() =>
-        engine.editPendingItem(id, {
-          body: chatRequest("x".repeat(1000)).body,
-        }),
-      ).toThrow(CaptureBudgetError)
+      expect(engine.forwardItem(id)).toBe(true)
     } finally {
-      releaseDebugCaptureMemory(filler)
+      allow()
     }
 
-    expect(engine.getItem(id)?.currentBody).toBe(chatRequest("original").body)
-    engine.forwardAllPending()
-    expect((await pending).modified).toBe(false)
+    expect((await pending).body).toBe(chatRequest("unrecorded").body)
+    expect(engine.getSnapshot().recent).toEqual([])
+    expect(engine.getSnapshot().stats.forwardedCount).toBe(1)
   })
 
-  test("a held response reserves the request it answers", async () => {
+  test("history keeps prompts compressed", async () => {
     const engine = newEngine()
-    engine.updateConfig({ enabled: true, direction: "response" })
-    const requestBody = chatRequest("y".repeat(20_000)).body
-    const response = chatResponse("short")
-    const responseBytes = Buffer.byteLength(await response.clone().text())
-    const before = debugCaptureMemoryUsage()
-
+    engine.updateConfig({ enabled: true, direction: "request" })
     const queued = nextQueued(engine)
-    const pending = engine.interceptResponse(
-      responseInput(response, requestBody),
+    const pending = engine.interceptRequest(
+      chatRequest("a plainly readable prompt"),
     )
-    await queued
-
-    expect(debugCaptureMemoryUsage() - before).toBe(
-      3 * responseBytes + 2 * Buffer.byteLength(requestBody),
-    )
-    engine.forwardAllPending()
+    const id = await queued
+    engine.forwardItem(id)
     await pending
-    engine.clearRecent()
-    expect(debugCaptureMemoryUsage()).toBe(before)
+
+    const stored = storedHistory(id)
+    expect(stored).not.toBeNull()
+    for (const column of [stored?.summary, stored?.item]) {
+      expect(Buffer.from(column ?? []).includes("plainly readable")).toBe(false)
+    }
+    expect(engine.getSnapshot().recent[0].preview).toContain(
+      "a plainly readable prompt",
+    )
   })
 
-  test("a suggestion without a preview still reserves its summary and operations", () => {
-    const item = { originalBody: "{}", currentBody: "{}" }
-    const summary = "s".repeat(10_000)
+  test("a restart starts without history", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "intercept-history-"))
+    const path = join(directory, "cache.sqlite")
+    try {
+      openCacheDatabase(path)
+      const engine = newEngine()
+      engine.updateConfig({ enabled: true, direction: "request" })
+      await forwardOne(engine)
+      expect(engine.getSnapshot().recent).toHaveLength(1)
 
-    const withSuggestion = retainedBytes({
-      ...item,
-      assistantSuggestion: {
-        id: "suggestion",
-        createdAt: new Date(0).toISOString(),
-        model: "test-model",
-        summary,
-        operations: [{ op: "delete", id: "msg-0", reason: "r".repeat(5000) }],
-        previewBody: null,
-        previewCanonical: null,
-        durationMs: 0,
-        reusedItemCount: 0,
-        reusedOperationCount: 0,
-        revision: 0,
-      },
-    })
+      openCacheDatabase(path)
 
-    expect(withSuggestion - retainedBytes(item)).toBeGreaterThan(15_000)
+      expect(engine.getSnapshot().recent).toEqual([])
+    } finally {
+      closeCacheDatabase()
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 })
 
@@ -338,8 +483,10 @@ describe("AI Assist session", () => {
 
   test("changing AI Assist settings or turning Intercept off forgets this session's results", async () => {
     const seen: Array<number | undefined> = []
+    const caches: Array<AssistantSessionCache> = []
     const engine = newEngine((options) => {
       seen.push(options.cache?.size)
+      if (options.cache) caches.push(options.cache)
       options.cache?.remember("scope", "key", { itemId: null, operations: [] })
       return Promise.resolve(noChanges)
     })
@@ -365,6 +512,8 @@ describe("AI Assist session", () => {
 
     // Remembered across runs; forgotten on a settings change and on turn-off.
     expect(seen).toEqual([0, 1, 0, 0])
+    // Replaced generations keep nothing behind.
+    expect(caches.slice(0, 3).map((cache) => cache.size)).toEqual([0, 0, 0])
     engine.forwardAllPending()
     await pending
   })
@@ -372,9 +521,13 @@ describe("AI Assist session", () => {
   test("a run still in flight cannot refill the cache after a settings change", async () => {
     const { promise: release, resolve } = Promise.withResolvers<undefined>()
     const seen: Array<number | undefined> = []
+    let replaced: AssistantSessionCache | undefined
     const engine = newEngine(async (options) => {
       seen.push(options.cache?.size)
-      if (seen.length === 1) await release
+      if (seen.length === 1) {
+        replaced = options.cache
+        await release
+      }
       options.cache?.remember("scope", "key", { itemId: null, operations: [] })
       return noChanges
     })
@@ -392,6 +545,7 @@ describe("AI Assist session", () => {
     await engine.triggerAssistant(id)
 
     expect(seen).toEqual([0, 0])
+    expect(replaced?.size).toBe(0)
     engine.forwardAllPending()
     await pending
   })

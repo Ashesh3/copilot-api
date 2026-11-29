@@ -48,6 +48,6 @@ export function captureOmissionMessage(
   if (capture.truncated || capture.bodyBytesComplete === false)
     return "Only part of the body was captured; the recorded byte count may be a lower bound."
   if (status === "interrupted")
-    return "Capture was interrupted by shutdown or collection limits; history may be incomplete."
+    return "This capture was interrupted because the gateway restarted before it finished; the response may be missing or incomplete."
   return undefined
 }

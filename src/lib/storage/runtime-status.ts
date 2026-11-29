@@ -26,6 +26,17 @@ export async function hasIncompleteTransfer(
   )
 }
 
+/** The main database's random identity, assigned when it was created. */
+export async function readStoreId(storage: Storage): Promise<string> {
+  return storage.read(async (session) => {
+    const rows = await session.query({
+      sql: "SELECT value FROM capi_metadata WHERE key = 'store_id'",
+      args: [],
+    })
+    return String(rows[0]?.value)
+  })
+}
+
 /** Called inside the caller's transfer snapshot, never through a second read. */
 export async function readBackupManifestMetadata(session: SqlSession) {
   const metadata = await session.query({
