@@ -283,3 +283,24 @@ dashboardRoutes.post(
   handleSetCodexCleanupModel,
 )
 dashboardRoutes.post("/api/settings/image-routing", handleSetImageRouting)
+
+// The live Intercept channel is upgraded in start.ts before Hono runs, so a
+// plain GET here means a reverse proxy dropped the Upgrade header.
+dashboardRoutes.get("/api/intercept/ws", (c) =>
+  c.json(
+    {
+      error: {
+        message: "WebSocket upgrade required",
+        type: "invalid_request_error",
+      },
+    },
+    426,
+  ),
+)
+
+// Unmatched admin API requests end here. Falling through would reach the
+// data-plane API key guard, which counts a request without an API key as a
+// failed login and bans the administrator's IP.
+dashboardRoutes.all("/api/*", (c) =>
+  c.json({ error: { message: "Not found", type: "not_found_error" } }, 404),
+)
