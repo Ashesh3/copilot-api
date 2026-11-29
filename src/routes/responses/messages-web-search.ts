@@ -34,6 +34,8 @@ export interface ManagedWebSearchReplay {
   /** The call's position among the managed calls of its round. */
   readonly index: number
   readonly count: number
+  /** A root signature covers the complete decoded envelope, not one child. */
+  readonly signed?: true
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -165,11 +167,53 @@ export function readManagedWebSearchReplay(
     toolResult: parsed.tool_result,
     index: parsed.index as number,
     count: parsed.count as number,
+    ...((
+      Object.keys(parsed).some((key) =>
+        key.replaceAll("_", "").toLowerCase().endsWith("signature"),
+      )
+    ) ?
+      { signed: true as const }
+    : {}),
   }
 }
 
+/** Rewrites a recognized replay without truncating edited result content. */
+export function writeManagedWebSearchReplay(
+  original: string,
+  replay: ManagedWebSearchReplay,
+): string | undefined {
+  const before = readManagedWebSearchReplay(original)
+  if (
+    !before
+    || before.signed
+    || !isToolUse(replay.toolUse)
+    || !isToolResult(replay.toolResult, replay.toolUse.id)
+    || !isPosition(replay.index, replay.count)
+  ) {
+    return undefined
+  }
+  const previous = JSON.parse(
+    Buffer.from(
+      original.slice(MANAGED_WEB_SEARCH_ENVELOPE_PREFIX.length),
+      "base64url",
+    ).toString("utf8"),
+  ) as Record<string, unknown>
+  const json = JSON.stringify({
+    ...previous,
+    tool_use: replay.toolUse,
+    tool_result: replay.toolResult,
+    index: replay.index,
+    count: replay.count,
+  })
+  if (!fitsEnvelope(json)) return undefined
+  return (
+    MANAGED_WEB_SEARCH_ENVELOPE_PREFIX
+    + Buffer.from(json, "utf8").toString("base64url")
+  )
+}
+
 /** What Codex shows for the search: the page it opened or the query. */
-function webSearchAction(input: Record<string, unknown>) {
+export function managedWebSearchAction(input: Record<string, unknown>) {
   if (typeof input.url === "string" && input.url) {
     return { type: "open_page", url: input.url }
   }
@@ -211,7 +255,7 @@ export function managedWebSearchCalls(
       id: `ws_${block.id}`,
       type: "web_search_call",
       status: "completed",
-      action: webSearchAction(block.input),
+      action: managedWebSearchAction(block.input),
       ...(state ? { encrypted_content: state } : {}),
     })
   }

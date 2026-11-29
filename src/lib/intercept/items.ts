@@ -14,7 +14,10 @@ import type {
 } from "./types"
 
 import { redactHeaders } from "./held-body"
-import { INTERCEPT_ASSISTANT_KINDS } from "./types"
+import {
+  INTERCEPT_ASSISTANT_KINDS,
+  INTERCEPT_ASSISTANT_MESSAGE_TYPES,
+} from "./types"
 
 /** 403: dropped by the operator. 504: no decision in time. 499: client gone. */
 export type DropStatus = 403 | 499 | 504
@@ -26,7 +29,13 @@ export function cloneConfig(config: InterceptConfig): InterceptConfig {
       ...config.filters,
       conditions: config.filters.conditions.map((c) => ({ ...c })),
     },
-    assistant: { ...config.assistant },
+    assistant: {
+      ...config.assistant,
+      messageKinds: [...config.assistant.messageKinds],
+      ...(config.assistant.messageTypes !== undefined ?
+        { messageTypes: [...config.assistant.messageTypes] }
+      : {}),
+    },
   }
 }
 
@@ -61,6 +70,13 @@ export function normalizeAssistant(
     messageKinds: INTERCEPT_ASSISTANT_KINDS.filter((kind) =>
       assistant.messageKinds.includes(kind),
     ),
+    ...(assistant.messageTypes !== undefined ?
+      {
+        messageTypes: INTERCEPT_ASSISTANT_MESSAGE_TYPES.filter((type) =>
+          assistant.messageTypes?.includes(type),
+        ),
+      }
+    : {}),
     systemPrompt: assistant.systemPrompt,
     instructionMode:
       assistant.instructionMode === "separate" ? "separate" : "shared",

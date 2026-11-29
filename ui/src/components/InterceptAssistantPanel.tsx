@@ -17,10 +17,14 @@ import { TextInput } from "@astryxdesign/core/TextInput"
 import type {
   InterceptAssistantConfig,
   InterceptAssistantEffort,
-  InterceptAssistantKind,
   InterceptAutopilot,
   InterceptPhase,
 } from "../../../src/lib/intercept/types"
+
+import {
+  ASSISTANT_MESSAGE_TYPE_OPTIONS,
+  selectedAssistantMessageTypes,
+} from "../../../src/lib/intercept/message-types"
 
 const EFFORT_LABELS: Record<InterceptAssistantEffort, string> = {
   default: "Model default",
@@ -37,24 +41,21 @@ const EFFORT_OPTIONS = (
   Object.entries(EFFORT_LABELS) as Array<[InterceptAssistantEffort, string]>
 ).map(([value, label]) => ({ value, label }))
 
-/** Exhaustive over `INTERCEPT_ASSISTANT_KINDS`, in the same order. */
-const KIND_LABELS: Record<InterceptAssistantKind, string> = {
-  system: "System",
-  developer: "Developer",
-  user: "User",
-  assistant: "Assistant",
-  thinking: "Thinking",
-  tool_call: "Tool call",
-  tool_result: "Tool result",
-}
+const MESSAGE_TYPE_GROUPS = [
+  "Messages",
+  "Tool calls",
+  "Tool results",
+  "Other content",
+] as const
 
-const KIND_OPTIONS = Object.keys(KIND_LABELS) as Array<InterceptAssistantKind>
-
-/** Mirrors the config route's refusal of an empty `messageKinds`. */
+/** Empty granular choices mean select-none; empty legacy choices stay invalid. */
 export function assistantSettingsError(
   assistant: InterceptAssistantConfig,
 ): string | undefined {
-  return assistant.messageKinds.length === 0 ?
+  return (
+      assistant.messageTypes === undefined
+        && assistant.messageKinds.length === 0
+    ) ?
       "Choose at least one message type for AI Assist"
     : undefined
 }
@@ -127,6 +128,7 @@ export function InterceptAssistantPanel({
   }
   const gaps = assistant.enabled ? autopilotGaps(assistant) : []
   const kindsError = assistantSettingsError(assistant)
+  const selectedTypes = selectedAssistantMessageTypes(assistant)
 
   return (
     <Card>
@@ -195,32 +197,61 @@ export function InterceptAssistantPanel({
         </div>
 
         <div className="intercept-assistant-section">
-          <CheckboxList
-            label="Message types"
-            description="Only these message types are sent to the assistant, and only they may be changed."
-            density="compact"
-            width={360}
-            value={assistant.messageKinds}
-            status={
-              kindsError ? { type: "error", message: kindsError } : undefined
-            }
-            onChange={(values) =>
-              onChange({
-                ...assistant,
-                messageKinds: KIND_OPTIONS.filter((kind) =>
-                  values.includes(kind),
-                ),
-              })
-            }
-          >
-            {KIND_OPTIONS.map((kind) => (
-              <CheckboxListItem
-                key={kind}
-                value={kind}
-                label={KIND_LABELS[kind]}
-              />
-            ))}
-          </CheckboxList>
+          <Text type="label">Message types</Text>
+          <Text type="supporting">
+            Only these message types are sent to the assistant, and only they
+            may be changed.
+          </Text>
+          {assistant.messageTypes !== undefined && selectedTypes.length === 0 ?
+            <Text type="supporting">
+              No message types selected. AI Assist will not read or change
+              messages.
+            </Text>
+          : null}
+          <div className="intercept-assistant-grid">
+            {MESSAGE_TYPE_GROUPS.map((group, index) => {
+              const options = ASSISTANT_MESSAGE_TYPE_OPTIONS.filter(
+                (option) => option.group === group,
+              )
+              const groupIds = new Set(options.map((option) => option.id))
+              return (
+                <CheckboxList
+                  key={group}
+                  label={group}
+                  density="compact"
+                  width={360}
+                  value={selectedTypes.filter((type) => groupIds.has(type))}
+                  status={
+                    index === 0 && kindsError ?
+                      { type: "error", message: kindsError }
+                    : undefined
+                  }
+                  onChange={(values) => {
+                    const next = new Set([
+                      ...selectedTypes.filter((type) => !groupIds.has(type)),
+                      ...options
+                        .filter((option) => values.includes(option.id))
+                        .map((option) => option.id),
+                    ])
+                    onChange({
+                      ...assistant,
+                      messageTypes: ASSISTANT_MESSAGE_TYPE_OPTIONS.filter(
+                        (option) => next.has(option.id),
+                      ).map((option) => option.id),
+                    })
+                  }}
+                >
+                  {options.map((option) => (
+                    <CheckboxListItem
+                      key={option.id}
+                      value={option.id}
+                      label={option.label}
+                    />
+                  ))}
+                </CheckboxList>
+              )
+            })}
+          </div>
         </div>
 
         <div className="intercept-assistant-section">

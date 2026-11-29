@@ -4,6 +4,22 @@ import { isRecord } from "~/lib/native-passthrough"
 import type { CanonicalItem, CanonicalView } from "./types"
 
 import {
+  anthropicMessageType,
+  type AnthropicParsedItem,
+  nativeResultProjection,
+  nativeWebKind,
+  plainDocumentFor,
+  plainDocumentProjection,
+  toolResultContentFor,
+  toolResultProjection,
+  validateNativeWebIdentity,
+} from "./canonical-anthropic-web"
+import {
+  nativeWebSigned,
+  projectNativeWebJson,
+  restoreNativeWebJson,
+} from "./canonical-native-web-json"
+import {
   asArray,
   asString,
   CanonicalEditError,
@@ -34,29 +50,6 @@ const TOOL_INPUT_BLOCKS = new Set([
 const THINKING_INSERT_ERROR =
   "Thinking blocks cannot be inserted: Anthropic requires a signature for each one."
 
-function isTextBlock(block: unknown): block is JsonRecord & { text: string } {
-  return (
-    isRecord(block) && block.type === "text" && typeof block.text === "string"
-  )
-}
-
-/** Text of a tool_result's content, and whether it maps to one editable field. */
-function toolResultText(content: unknown): { text: string; editable: boolean } {
-  if (content === undefined || typeof content === "string") {
-    return { text: content ?? "", editable: true }
-  }
-  const blocks = asArray(content)
-  if (blocks.length === 1 && isTextBlock(blocks[0])) {
-    return { text: blocks[0].text, editable: true }
-  }
-  return {
-    text: blocks
-      .map((b) => (isTextBlock(b) ? b.text : placeholderFor(b)))
-      .join("\n"),
-    editable: false,
-  }
-}
-
 function parseBlock(block: unknown, id: string, role: string): CanonicalItem {
   const kind =
     role === "system" ? "system"
@@ -74,6 +67,47 @@ function parseBlock(block: unknown, id: string, role: string): CanonicalItem {
     }
   }
   const type = asString(block.type)
+  const native = nativeWebKind(block)
+  if (
+    native === "call"
+    && isRecord(block.input)
+    && typeof block.name === "string"
+    && block.name.trim()
+  ) {
+    const { text, opaque } = projectNativeWebJson(block.input)
+    const signed = nativeWebSigned(block)
+    return {
+      id,
+      kind: "tool_call",
+      role: "assistant",
+      label: `${type === "mcp_tool_use" ? "MCP" : "Server"} Tool Call: ${block.name}`,
+      content: signed ? "[signed native web call]" : text,
+      toolName: asString(block.name),
+      toolCallId: asString(block.id),
+      ...(signed ? {} : { toolArguments: text }),
+      ...(signed || opaque ? { opaque: true } : {}),
+    }
+  }
+  if (native === "result") {
+    const { text, editable } = nativeResultProjection(block)
+    const signed = nativeWebSigned(block)
+    return {
+      id,
+      kind: "tool_result",
+      role,
+      label:
+        type === "mcp_tool_result" ? "MCP Tool Result"
+        : type === "web_fetch_tool_result" ? "Web Fetch Result"
+        : "Web Search Result",
+      content: signed ? "[signed native web result]" : text,
+      toolName:
+        type === "mcp_tool_result" ? undefined
+        : type === "web_fetch_tool_result" ? "web_fetch"
+        : "web_search",
+      toolCallId: asString(block.tool_use_id),
+      ...(signed || !editable ? { opaque: true } : {}),
+    }
+  }
   switch (type) {
     case "text": {
       if (typeof block.text !== "string") break
@@ -130,19 +164,30 @@ function parseBlock(block: unknown, id: string, role: string): CanonicalItem {
       }
     }
     case "tool_result": {
-      const { text, editable } = toolResultText(block.content)
+      const { text, editable } = toolResultProjection(block.content)
+      const signed = nativeWebSigned(block)
       return {
         id,
         kind: "tool_result",
         role: "user",
         label: "Tool Result",
-        content: text,
+        content: signed ? "[signed tool result]" : text,
         toolCallId: asString(block.tool_use_id),
-        ...(editable ? {} : { opaque: true }),
+        ...(editable && !signed ? {} : { opaque: true }),
       }
     }
-    case "image":
     case "document": {
+      const projection = plainDocumentProjection(block)
+      return {
+        id,
+        kind,
+        role,
+        label: `${roleLabel} Document`,
+        content: projection?.text ?? placeholderFor(block),
+        ...(projection ? {} : { opaque: true }),
+      }
+    }
+    case "image": {
       return {
         id,
         kind,
@@ -172,7 +217,7 @@ function parseContainer(
   container: string,
   role: string,
   partPrefix: string,
-): Array<ParsedItem> {
+): Array<AnthropicParsedItem> {
   if (typeof content === "string") {
     return [
       {
@@ -184,13 +229,21 @@ function parseContainer(
       },
     ]
   }
-  return asArray(content).map((block, j) => ({
-    item: parseBlock(block, `${partPrefix}${j}`, role),
-    container,
-    containerRole: role,
-    partsContainer: true,
-    ref: { t: "part", j } satisfies NodeRef,
-  }))
+  return asArray(content).map((block, j) => {
+    const messageType = anthropicMessageType(block)
+    return {
+      item: {
+        ...parseBlock(block, `${partPrefix}${j}`, role),
+        ...(messageType ? { messageType } : {}),
+      },
+      container,
+      containerRole: role,
+      partsContainer: true,
+      ref: { t: "part", j } satisfies NodeRef,
+      fixedToolIdentity: messageType !== undefined,
+      nativeInvocation: nativeWebKind(block) !== undefined,
+    }
+  })
 }
 
 /** The block an entry writes; untouched blocks are returned as-is. */
@@ -207,6 +260,9 @@ function blockFor(entry: Entry, blocks: ReadonlyArray<unknown>): unknown {
       case "thinking": {
         return { ...block, thinking: item.content }
       }
+      case "document": {
+        return plainDocumentFor(block, item.content)
+      }
       case "tool_use": {
         return {
           ...block,
@@ -215,15 +271,35 @@ function blockFor(entry: Entry, blocks: ReadonlyArray<unknown>): unknown {
           input: validatedToolArguments(entry, true).value,
         }
       }
+      case "server_tool_use":
+      case "mcp_tool_use": {
+        if (nativeWebKind(block) !== "call") return block
+        return {
+          ...block,
+          input: restoreNativeWebJson(
+            block.input,
+            validatedToolArguments(entry, true).text,
+          ),
+        }
+      }
+      case "web_search_tool_result":
+      case "web_fetch_tool_result": {
+        return {
+          ...block,
+          content: restoreNativeWebJson(block.content, item.content),
+        }
+      }
+      case "mcp_tool_result": {
+        return {
+          ...block,
+          content: toolResultContentFor(block.content, item.content),
+        }
+      }
       case "tool_result": {
-        const content = asArray(block.content)
         return {
           ...block,
           tool_use_id: item.toolCallId ?? block.tool_use_id,
-          content:
-            Array.isArray(block.content) ?
-              [{ ...(content[0] as JsonRecord), text: item.content }]
-            : item.content,
+          content: toolResultContentFor(block.content, item.content),
         }
       }
       default: {
@@ -265,7 +341,7 @@ function hasToolUse(content: unknown): boolean {
 
 // ─── Requests ───────────────────────────────────────────────────────────────
 
-function parseRequestItems(body: JsonRecord): Array<ParsedItem> {
+function parseRequestItems(body: JsonRecord): Array<AnthropicParsedItem> {
   const system =
     body.system === undefined ?
       []
@@ -381,6 +457,7 @@ export function patchAnthropicRequest(
 ): JsonRecord | undefined {
   const messages = asArray(body.messages)
   const parsed = parseRequestItems(body)
+  validateNativeWebIdentity(parsed, edited)
   const { entries, unchanged } = classifyEdits(parsed, edited)
   if (unchanged) return undefined
 
@@ -442,7 +519,7 @@ export function patchAnthropicRequest(
 
 // ─── Responses (JSON and the final object of a stream) ──────────────────────
 
-function parseResponseItems(message: JsonRecord): Array<ParsedItem> {
+function parseResponseItems(message: JsonRecord): Array<AnthropicParsedItem> {
   return parseContainer(
     asArray(message.content),
     "out",
@@ -472,10 +549,9 @@ export function patchAnthropicResponse(
   edited: ReadonlyArray<CanonicalItem>,
 ): JsonRecord | undefined {
   const blocks = asArray(message.content)
-  const { entries, unchanged } = classifyEdits(
-    parseResponseItems(message),
-    edited,
-  )
+  const parsed = parseResponseItems(message)
+  validateNativeWebIdentity(parsed, edited)
+  const { entries, unchanged } = classifyEdits(parsed, edited)
   if (unchanged) return undefined
   for (const e of entries) {
     if (e.orig || e.item.kind === "assistant" || e.item.kind === "tool_call")
