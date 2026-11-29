@@ -31,7 +31,7 @@ export interface AppConfig {
   /** Live image model that serves every image request; absent means automatic. */
   imageRoutingModel?: string
   /**
-   * Saved Intercept settings. Read through `storedInterceptConfig`, which
+   * Saved Intercept settings. Read through `storedInterceptSettings`, which
    * validates them, so a bad value never invalidates this configuration.
    */
   intercept?: unknown

@@ -18,9 +18,23 @@ import { DEFAULT_INTERCEPT_CONFIG } from "./types"
 
 /**
  * Intercept settings kept in the app configuration (the main database), so
- * they survive restarts: on or off, capture direction, hold time and timeout
- * action, rules, and AI Assist. Held items and History are not settings.
+ * they survive restarts: capture direction, hold time and timeout action,
+ * rules, and AI Assist. The on/off switch is not a saved setting: Intercept
+ * always starts off. Held items and History are not settings either.
  */
+export type InterceptSettings = Omit<InterceptConfig, "enabled">
+
+/** A dashboard change to the saved settings. */
+export type InterceptSettingsPatch = Omit<InterceptConfigPatch, "enabled">
+
+function settingsOf(config: InterceptConfig): InterceptSettings {
+  const { enabled: _notSaved, ...settings } = config
+  return settings
+}
+
+const DEFAULT_SETTINGS = settingsOf(
+  mergeInterceptConfig(DEFAULT_INTERCEPT_CONFIG, {}),
+)
 
 /**
  * Gives rules saved without an ID, or with one an earlier rule already uses,
@@ -46,31 +60,35 @@ function withRuleIds(
   })
 }
 
+/** The saved settings document: everything but the on/off switch, ignored. */
+const storedSettingsSchema = interceptConfigPatchSchema.omit({ enabled: true })
+
 /** Saved settings over the defaults; a value that does not parse is ignored. */
-export function storedInterceptConfig(value: unknown): InterceptConfig {
-  if (value === undefined)
-    return mergeInterceptConfig(DEFAULT_INTERCEPT_CONFIG, {})
-  const parsed = interceptConfigPatchSchema.safeParse(value)
+export function storedInterceptSettings(value: unknown): InterceptSettings {
+  if (value === undefined) return DEFAULT_SETTINGS
+  const parsed = storedSettingsSchema.safeParse(value)
   if (!parsed.success) {
     consola.warn("[Intercept] Saved settings are invalid; using the defaults")
-    return mergeInterceptConfig(DEFAULT_INTERCEPT_CONFIG, {})
+    return DEFAULT_SETTINGS
   }
   const { filters, ...rest } = parsed.data
-  return mergeInterceptConfig(DEFAULT_INTERCEPT_CONFIG, {
-    ...rest,
-    ...(filters ?
-      { filters: { ...filters, conditions: withRuleIds(filters.conditions) } }
-    : {}),
-  })
+  return settingsOf(
+    mergeInterceptConfig(DEFAULT_INTERCEPT_CONFIG, {
+      ...rest,
+      ...(filters ?
+        { filters: { ...filters, conditions: withRuleIds(filters.conditions) } }
+      : {}),
+    }),
+  )
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null
 }
 
-function savedSettingsIn(snapshot: RuntimeSnapshot): InterceptConfig {
+function savedSettingsIn(snapshot: RuntimeSnapshot): InterceptSettings {
   const value = snapshot.documents.get("app")?.value
-  return storedInterceptConfig(isRecord(value) ? value.intercept : undefined)
+  return storedInterceptSettings(isRecord(value) ? value.intercept : undefined)
 }
 
 /**
@@ -80,7 +98,7 @@ function savedSettingsIn(snapshot: RuntimeSnapshot): InterceptConfig {
  * held item's timer can act on the old settings. Returns a function that
  * stops following.
  */
-export function followSavedInterceptConfig(
+export function followSavedInterceptSettings(
   engine: InterceptEngine,
 ): () => void {
   const runtime = peekStorageRuntime()
@@ -96,15 +114,17 @@ export function followSavedInterceptConfig(
  * runs on the latest saved settings, so concurrent patches keep each
  * other's changes.
  */
-export async function saveInterceptConfig(
-  patch: InterceptConfigPatch,
-): Promise<InterceptConfig> {
+export async function saveInterceptSettings(
+  patch: InterceptSettingsPatch,
+): Promise<InterceptSettings> {
   const committed = await updateConfig((config) => ({
     ...config,
-    intercept: mergeInterceptConfig(
-      storedInterceptConfig(config.intercept),
-      patch,
+    intercept: settingsOf(
+      mergeInterceptConfig(
+        { ...storedInterceptSettings(config.intercept), enabled: false },
+        patch,
+      ),
     ),
   }))
-  return storedInterceptConfig(committed.intercept)
+  return storedInterceptSettings(committed.intercept)
 }

@@ -262,12 +262,14 @@ export class InterceptEngine {
 
   /**
    * Applies saved settings, as storage publishes them, when they differ from
-   * the running ones. Returns the running settings.
+   * the running ones. The on/off switch is not a saved setting and stays as
+   * it is. Returns the running settings.
    */
-  applySavedSettings(saved: InterceptConfig): InterceptConfig {
-    if (JSON.stringify(saved) === JSON.stringify(this.config))
+  applySavedSettings(saved: Omit<InterceptConfig, "enabled">): InterceptConfig {
+    const next = mergeInterceptConfig(this.config, saved)
+    if (JSON.stringify(next) === JSON.stringify(this.config))
       return this.getConfig()
-    return this.updateConfig(saved)
+    return this.updateConfig(next)
   }
 
   /** Cheap gate so transports skip all intercept work while it is off. */

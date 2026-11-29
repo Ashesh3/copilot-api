@@ -13,7 +13,7 @@ import {
 } from "~/lib/intercept/assistant-prompt"
 import { CanonicalEditError } from "~/lib/intercept/canonical"
 import { interceptConfigPatchSchema } from "~/lib/intercept/config-schema"
-import { saveInterceptConfig } from "~/lib/intercept/config-store"
+import { saveInterceptSettings } from "~/lib/intercept/config-store"
 import { interceptEngine, StaleRevisionError } from "~/lib/intercept/engine"
 import { INTERCEPT_ASSISTANT_MESSAGE_TYPES } from "~/lib/intercept/types"
 
@@ -146,11 +146,15 @@ export async function handleUpdateInterceptConfig(c: Context) {
   })
   if (!body.ok) return c.json({ error: body.error }, 400)
   // The schema also rejects invalid regex rules, so a saved rule always runs.
-  const patch = body.value ?? {}
-  // Saved first, so what runs is always what the next start loads.
-  const config = interceptEngine.applySavedSettings(
-    await saveInterceptConfig(patch),
-  )
+  const { enabled, ...settings } = body.value ?? {}
+  // Settings are saved first, so what runs is what the next start loads.
+  // The on/off switch is not saved: Intercept always starts off.
+  if (Object.keys(settings).length > 0)
+    interceptEngine.applySavedSettings(await saveInterceptSettings(settings))
+  const config =
+    enabled === undefined ?
+      interceptEngine.getConfig()
+    : interceptEngine.updateConfig({ enabled })
   return c.json({ config, snapshot: interceptEngine.getSnapshot() })
 }
 

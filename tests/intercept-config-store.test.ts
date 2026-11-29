@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
 
+import type { InterceptConfig } from "~/lib/intercept/types"
+
 import { getConfig, setConfigForTest } from "~/lib/config"
 import {
-  followSavedInterceptConfig,
-  saveInterceptConfig,
-  storedInterceptConfig,
+  followSavedInterceptSettings,
+  saveInterceptSettings,
+  storedInterceptSettings,
 } from "~/lib/intercept/config-store"
 import { InterceptEngine, interceptEngine } from "~/lib/intercept/engine"
 import { DEFAULT_INTERCEPT_CONFIG } from "~/lib/intercept/types"
@@ -34,6 +36,8 @@ afterEach(async () => {
   await resetTestAdminSession()
 })
 
+const { enabled: _off, ...DEFAULT_SETTINGS } = DEFAULT_INTERCEPT_CONFIG
+
 const filters = {
   enabled: true,
   matchMode: "any" as const,
@@ -50,7 +54,6 @@ const filters = {
 }
 
 const settings = {
-  enabled: true,
   direction: "request" as const,
   timeoutSeconds: 90,
   timeoutAction: "drop" as const,
@@ -66,71 +69,61 @@ const settings = {
   },
 }
 
-test("Intercept settings saved from the dashboard survive a restart", async () => {
-  const response = await server.request("/dashboard/api/intercept/config", {
+async function putConfig(body: unknown): Promise<Response> {
+  return await server.request("/dashboard/api/intercept/config", {
     method: "PUT",
     headers: adminHeaders(admin),
-    body: JSON.stringify(settings),
+    body: JSON.stringify(body),
   })
+}
+
+test("saved settings survive a restart, but Intercept starts off", async () => {
+  const response = await putConfig({ ...settings, enabled: true })
   expect(response.status).toBe(200)
-  const { config } = (await response.json()) as { config: unknown }
-  expect(config).toMatchObject(settings)
+  const { config } = (await response.json()) as { config: InterceptConfig }
+  expect(config).toMatchObject({ ...settings, enabled: true })
+  expect(Object.hasOwn(getConfig().intercept as object, "enabled")).toBe(false)
 
   const storageConfig = getStorageRuntime().config
   await closeStorageRuntime()
   await initializeStorageRuntime({ config: storageConfig })
   const restarted = new InterceptEngine()
-  const stop = followSavedInterceptConfig(restarted)
+  const stop = followSavedInterceptSettings(restarted)
   try {
-    expect(restarted.getConfig()).toEqual(
-      config as typeof DEFAULT_INTERCEPT_CONFIG,
-    )
+    expect(restarted.getConfig()).toEqual({ ...config, enabled: false })
   } finally {
     stop()
     restarted.resetForTest()
   }
 })
 
-test("a held item follows a saved change as soon as storage publishes it", async () => {
+test("switching Intercept on or off saves nothing", async () => {
+  const response = await putConfig({ enabled: true })
+
+  expect(response.status).toBe(200)
+  expect(interceptEngine.isEnabled()).toBe(true)
+  expect(getConfig().intercept).toBeUndefined()
+})
+
+test("a running engine takes saved settings as storage publishes them", async () => {
   const engine = new InterceptEngine()
-  const stop = followSavedInterceptConfig(engine)
+  const stop = followSavedInterceptSettings(engine)
   try {
+    engine.updateConfig({ enabled: true })
+    const published: Array<InterceptConfig> = []
+    engine.subscribe((event) => {
+      if (event.type === "config") published.push(event.config)
+    })
+
     // Saved without being handed to the engine, as when a save committed
     // but its response failed: publishing the snapshot is enough.
-    await saveInterceptConfig({
+    await saveInterceptSettings({ direction: "request", timeoutAction: "drop" })
+
+    expect(published.at(-1)).toMatchObject({
       enabled: true,
       direction: "request",
       timeoutAction: "drop",
     })
-    expect(engine.isEnabled()).toBe(true)
-    const queued = new Promise<void>((resolve) => {
-      const unsubscribe = engine.subscribe((event) => {
-        if (event.type !== "queued") return
-        unsubscribe()
-        resolve()
-      })
-    })
-    const held = engine.interceptRequest({
-      method: "POST",
-      path: "/chat/completions",
-      url: "https://api.githubcopilot.com/chat/completions",
-      upstream: "copilot",
-      headers: {},
-      body: JSON.stringify({
-        model: "gpt-4o",
-        messages: [{ role: "user", content: "held" }],
-      }),
-    })
-    await queued
-
-    await saveInterceptConfig({ enabled: false })
-
-    // Turning Intercept off forwards what it holds instead of dropping it;
-    // nothing reads the engine before the held request is released.
-    const outcome = await held
-    expect(outcome.held).toBe(true)
-    expect(outcome.body).toContain('"held"')
-    expect(engine.isEnabled()).toBe(false)
   } finally {
     stop()
     engine.resetForTest()
@@ -139,12 +132,12 @@ test("a held item follows a saved change as soon as storage publishes it", async
 
 test("overlapping partial updates keep each other's changes", async () => {
   await Promise.all([
-    saveInterceptConfig({ direction: "response" }),
-    saveInterceptConfig({ timeoutSeconds: 120 }),
-    saveInterceptConfig({ filters }),
+    saveInterceptSettings({ direction: "response" }),
+    saveInterceptSettings({ timeoutSeconds: 120 }),
+    saveInterceptSettings({ filters }),
   ])
 
-  expect(storedInterceptConfig(getConfig().intercept)).toMatchObject({
+  expect(storedInterceptSettings(getConfig().intercept)).toMatchObject({
     direction: "response",
     timeoutSeconds: 120,
     filters,
@@ -152,15 +145,11 @@ test("overlapping partial updates keep each other's changes", async () => {
 })
 
 test("the dashboard rejects a rule whose regex would never run", async () => {
-  const response = await server.request("/dashboard/api/intercept/config", {
-    method: "PUT",
-    headers: adminHeaders(admin),
-    body: JSON.stringify({
-      filters: {
-        ...filters,
-        conditions: [{ field: "model", operator: "regex", value: "(" }],
-      },
-    }),
+  const response = await putConfig({
+    filters: {
+      ...filters,
+      conditions: [{ field: "model", operator: "regex", value: "(" }],
+    },
   })
 
   expect(response.status).toBe(400)
@@ -169,18 +158,32 @@ test("the dashboard rejects a rule whose regex would never run", async () => {
 })
 
 test("missing or invalid saved settings fall back to the defaults", () => {
-  expect(storedInterceptConfig(undefined)).toEqual(DEFAULT_INTERCEPT_CONFIG)
-  expect(storedInterceptConfig({ direction: "sideways" })).toEqual(
-    DEFAULT_INTERCEPT_CONFIG,
+  expect(storedInterceptSettings(undefined)).toEqual(DEFAULT_SETTINGS)
+  expect(storedInterceptSettings({ direction: "sideways" })).toEqual(
+    DEFAULT_SETTINGS,
   )
   expect(
-    storedInterceptConfig({
+    storedInterceptSettings({
       filters: {
         ...filters,
         conditions: [{ field: "model", operator: "regex", value: "(" }],
       },
     }),
-  ).toEqual(DEFAULT_INTERCEPT_CONFIG)
+  ).toEqual(DEFAULT_SETTINGS)
+})
+
+test("a saved on/off value is ignored, whatever it is", () => {
+  expect(
+    storedInterceptSettings({
+      enabled: "on",
+      direction: "response",
+      timeoutAction: "drop",
+    }),
+  ).toEqual({
+    ...DEFAULT_SETTINGS,
+    direction: "response",
+    timeoutAction: "drop",
+  })
 })
 
 test("saved rules without a unique ID keep the same free one on every read", () => {
@@ -196,7 +199,7 @@ test("saved rules without a unique ID keep the same free one on every read", () 
   }
 
   const ids = () =>
-    storedInterceptConfig(saved).filters.conditions.map((rule) => rule.id)
+    storedInterceptSettings(saved).filters.conditions.map((rule) => rule.id)
   expect(ids()).toEqual(["rule-2", "rule-1", "rule-3"])
   expect(ids()).toEqual(ids())
 })
