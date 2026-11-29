@@ -265,6 +265,30 @@ test("dashboard login does not automatically trust the observed IP", async () =>
   expect(await response.json()).toEqual([])
 })
 
+test("an administrator's unmatched dashboard API requests never count toward an IP ban", async () => {
+  const headers = {
+    cookie: admin.cookie,
+    "x-copilot-peer-ip": "127.0.0.1",
+    "x-forwarded-for": "198.51.100.21",
+  }
+  // A proxy that drops the Upgrade header turns each live-channel reconnect
+  // into a plain GET.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const socket = await server.request("/dashboard/api/intercept/ws", {
+      headers,
+    })
+    expect(socket.status).toBe(426)
+  }
+  const unknown = await server.request("/dashboard/api/no-such-route", {
+    headers,
+  })
+  expect(unknown.status).toBe(404)
+
+  expect(isIpBlocked("198.51.100.21")).toBe(false)
+  const overview = await server.request("/dashboard/api/overview", { headers })
+  expect(overview.status).toBe(200)
+})
+
 test("dashboard can add, disable, enable, and remove IPv6 allowlist entries", async () => {
   const ipv6 = "2406:7400:63:c69b:78ad:65b1:41f5:ccce"
 
