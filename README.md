@@ -827,21 +827,34 @@ docker compose run --rm --no-deps copilot-api admin --reset
 docker compose up -d copilot-api
 ```
 
+LLM Debug captures, Intercept history and the AI Assist cache live in a
+separate cache database, `copilot-api-cache.sqlite`, next to the main database
+in `DATA_DIR`. Records are stored zstd-compressed and deleted when they expire.
+When records pass 5 GB, the oldest are removed first, and from 4 GB on disk
+every dashboard page shows a warning. **Export database** and the encrypted CLI
+backups never include this file; deleting it while the gateway is stopped
+only loses those records. The running gateway holds the file exclusively,
+through `copilot-api-cache.sqlite.lock` beside it, so a second gateway started
+on the same `DATA_DIR` stops with an error instead of sharing it, and a cache
+file left by a different main database (for example after restoring another
+installation into the directory) is discarded unread.
+
 LLM Debug retains original outbound request and response bodies, URLs, headers,
-and error details in server memory only, without sensitive-value filtering or
-JSON/SSE reconstruction. Captures never enter SQLite or application backups.
-Successful captures expire after ten minutes; failed or
-interrupted captures after one hour. Capacity limits can evict entries sooner.
-Captures and active buffers share a 1 GiB memory budget. At capacity, the oldest
-successful captures are removed first, then the oldest remaining captures,
-including failures. The dashboard reports eviction and skipped-capture counts.
+and error details without sensitive-value filtering or JSON/SSE
+reconstruction, so the cache database contains credentials. On Linux and macOS
+it is created readable by its owner only; on Windows it takes the data
+directory's permissions, like the main database. Successful captures expire ten
+minutes after the request started; failed, aborted, and interrupted captures
+after one hour. There is no count or memory limit. Captures survive a restart
+until they expire; one still in progress when the gateway stopped shows as
+interrupted. **Clear All** removes every capture.
 Replay supports complete replayable Chat Completions and Responses captures,
 preserves the captured request body, and obtains fresh server-side credentials.
 Incomplete and legacy redacted request bodies can be edited before replay;
 expired entries and removed or changed providers remain unavailable.
 Large response captures use an anonymous temporary file while collecting the
-stream; the file is removed when capture finishes, and retained captures are
-process-local. Clear and restart remove captures. Capture follows downstream consumption with bounded read-ahead.
+stream; the file is removed when capture finishes. Capture follows downstream
+consumption with bounded read-ahead.
 Read-only containers need writable mounts for `/app/data` and a temporary
 directory such as `/tmp`.
 
@@ -859,12 +872,14 @@ changed what was edited is held again for review, or, once Intercept is off,
 refused with an `intercept_replay_conflict` error instead of being sent
 without the edits; and only the final upstream response is held. A dropped
 request or response reaches the client as an `intercept_dropped` error. A
-request's `stream` mode cannot be edited. Held
-bodies, edits, and assistant suggestions stay in server memory and share the
-LLM Debug memory budget; when it is full, traffic passes through unheld and
-edits that would not fit are refused. Credential headers are shown redacted.
-Turning Intercept off forwards everything it holds, including responses still
-being read. While a streaming request is held, or its response is read for
+request's `stream` mode cannot be edited. Held items stay in server memory,
+without a size limit, until they are forwarded or dropped. Credential headers
+are shown redacted. Resolved items move to History in the cache database for
+ten minutes, or one hour when dropped, aborted, timed out, or answered with a
+non-2xx status. Turning Intercept off forwards everything it holds, including
+responses still being read, then clears History, the counters, and the AI
+Assist cache; a restart starts with all three empty.
+While a streaming request is held, or its response is read for
 review, the client's stream is opened and kept alive with SSE keep-alive
 frames, so clients and proxies do not time out while the operator decides;
 errors after that point arrive as in-stream errors. That early response
@@ -910,8 +925,8 @@ the assistant has not handled are sent, earlier results are reused, and a
 response change the operator accepted is not sent again with the next request.
 Requests without a client session ID, and images or other read-only parts, are
 always reviewed afresh; "Run without cache" sends everything. Changing any AI
-Assist setting or turning Intercept off clears this memory, including for runs
-still in progress. The system prompt is editable (blank uses
+Assist setting or turning Intercept off discards these results, including
+those of runs still in progress. The system prompt is editable (blank uses
 the default); the reply format the gateway parses is always appended to it.
 The model replies with edit operations, preferably find-and-replace edits of
 just the changed text, which are checked against the item and shown as a diff
@@ -937,8 +952,8 @@ account settings, and the other dashboard pages remain available.
 shows Last 24 hours and Lifetime token/request totals. Usage/model and routing
 detail older than 24 hours is deleted; lifetime numbers remain. Pending
 usage/routing telemetry is bounded to 2,000 records, 16 MiB, and five minutes.
-LLM Debug has its own process-local count and memory budget; pressure evicts
-whole captures instead of rewriting captured bodies. Collection-gap indicators
+LLM Debug captures live in the cache database, whose size limit removes whole
+records, oldest first, instead of rewriting captured bodies. Collection-gap indicators
 report known loss and uncertainty instead of claiming complete history.
 
 The Usage page's **Reset usage** action permanently clears the last-24-hour and
@@ -950,8 +965,8 @@ collection failures can still display a warning after a reset.
 
 Settings provides **Export database**. Enter the current administrator password
 to download a consistent `.sqlite` snapshot of all committed database state,
-including credentials, administrator state, settings, and history. The file
-contains secrets and is **not encrypted**. The endpoint requires an administrator
+including credentials, administrator state, settings, and history, but not the
+cache database. The file contains secrets and is **not encrypted**. The endpoint requires an administrator
 session, the current password, and the existing CSRF and Origin checks.
 See the [storage runbook](docs/sqlite-storage.md) for stopped-service restoration
 and the retained password-encrypted CLI backup and restore commands.
@@ -1566,11 +1581,12 @@ returns `200` with `{ "text": "..." }`.
   to the client, ordinary logs, and Sentry with its status and content type.
   Protect their transport, retention, and access, and rotate credentials exposed
   through those channels.
-- **Diagnostic history is raw and memory only.** LLM Debug retains complete
-  unfiltered request and response content, including credentials, outside the database and backups. Access requires an administrator
-  session; successful captures expire after ten minutes and unsuccessful
-  captures after one hour, subject to the 1 GiB budget and oldest-success-first
-  capacity eviction.
+- **Diagnostic history is raw.** LLM Debug retains complete unfiltered request
+  and response content, including credentials, in the cache database beside
+  the main database, outside exports and backups; protect `DATA_DIR` as you
+  protect the main database. Access requires an administrator session;
+  successful captures expire after ten minutes and unsuccessful captures after
+  one hour, or sooner when the cache passes 5 GB.
 - **Use Sentry deliberately.** When `SENTRY_DSN` is set, AI prompt and completion
   content is recorded by default. Set `SENTRY_AI_RECORD_INPUTS=false` before
   handling sensitive data.

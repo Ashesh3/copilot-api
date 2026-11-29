@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, expect, jest, test } from "bun:test"
 
-import { debugCaptureMemoryUsage } from "../src/lib/debug-capture"
 import {
   abortLlmDebugLog,
   clearLlmDebugLogs,
@@ -20,7 +19,7 @@ afterEach(async () => {
   jest.useRealTimers()
 })
 
-test("captures request and response in memory without initializing storage", async () => {
+test("captures request and response in the cache database without initializing storage", async () => {
   const id = startLlmDebugLog({
     method: "POST",
     path: "/responses",
@@ -487,34 +486,7 @@ test("retains complete previews inside the retention window", async () => {
   expect(entry?.requestPreview).toContain(longPrompt)
 })
 
-test("timer releases expired captures from memory without dashboard reads", async () => {
-  jest.useFakeTimers()
-  const startedAtMs = Date.now()
-  const id = startLlmDebugLog({
-    method: "POST",
-    path: "/responses",
-    requestBody: JSON.stringify({ model: "idle-model", input: "retained" }),
-    requestHeaders: {},
-    startedAtMs,
-    url: "https://example.test/responses",
-  })
-  finishLlmDebugLog(id, {
-    body: "{}",
-    headers: {},
-    status: 200,
-    statusText: "OK",
-  })
-
-  expect(debugCaptureMemoryUsage()).toBeGreaterThan(0)
-  jest.advanceTimersByTime(LLM_DEBUG_HISTORY_WINDOW_MS)
-  expect(debugCaptureMemoryUsage()).toBe(0)
-  jest.setSystemTime(startedAtMs)
-
-  // Moving the clock back proves the timer removed the capture itself.
-  expect((await listLlmDebugLogs()).count).toBe(0)
-})
-
-test("paginates memory by timestamp and id without duplicates", async () => {
+test("paginates by timestamp and id without duplicates", async () => {
   const startedAtMs = Date.now()
   const ids = Array.from({ length: 5 }, () =>
     startLlmDebugLog({
@@ -538,34 +510,6 @@ test("paginates memory by timestamp and id without duplicates", async () => {
   const third = await listLlmDebugLogs({ limit: 2, cursor: second.cursor })
   expect(third.entries.map((entry) => entry.id)).toEqual(ids.slice(4))
   expect(third.cursor).toBeNull()
-})
-
-test("successful captures expire exactly at ten minutes and pending captures at one hour", async () => {
-  jest.useFakeTimers()
-  const startedAtMs = Date.now()
-  const input = {
-    method: "POST",
-    path: "/responses",
-    requestBody: "{}",
-    requestHeaders: {},
-    url: "https://example.test/responses",
-  }
-  const complete = startLlmDebugLog(input)
-  const pending = startLlmDebugLog(input)
-  finishLlmDebugLog(complete, {
-    body: "{}",
-    headers: {},
-    status: 200,
-    statusText: "OK",
-  })
-  jest.setSystemTime(startedAtMs + LLM_DEBUG_HISTORY_WINDOW_MS - 1)
-  expect(await getLlmDebugLog(complete)).toBeDefined()
-  jest.setSystemTime(startedAtMs + LLM_DEBUG_HISTORY_WINDOW_MS)
-  expect(await getLlmDebugLog(complete)).toBeUndefined()
-  expect(await getLlmDebugLog(pending)).toBeDefined()
-  jest.setSystemTime(startedAtMs + 60 * 60_000)
-  expect(await getLlmDebugLog(pending)).toBeUndefined()
-  expect(debugCaptureMemoryUsage()).toBe(0)
 })
 
 test("keeps aborted requests terminal when late response work finishes", async () => {

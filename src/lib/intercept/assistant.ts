@@ -544,6 +544,8 @@ interface AssistantPlan {
   reused: Array<AssistantDiffOp>
   /** Of those, the items inserted at the very start. */
   reusedStart: Array<AssistantDiffOp>
+  /** Whether the start insertions of this conversation are known. */
+  startKnown: boolean
   reusedItemCount: number
   /** Items of the selected types the model has not handled yet. */
   fresh: Array<CanonicalItem>
@@ -589,33 +591,42 @@ function planAssistantRun(
     keys: new Map(items.map((entry, index) => [entry.id, keys[index]])),
     reused: [],
     reusedStart: [],
+    startKnown: false,
     reusedItemCount: 0,
     fresh: [],
     otherKinds: 0,
     context: [],
     contextKeys: new Map(),
   }
-  for (const [index, entry] of items.entries()) {
-    if (!isAssistantMessageTypeSelected(entry, options.config)) {
-      plan.otherKinds += 1
-      continue
-    }
-    // Read-only nodes show only a placeholder, so two different images would
-    // share a key: they are always reviewed afresh.
-    const earlier =
-      scope && !entry.opaque ?
-        cache?.lookup(scope, keys[index], entry.id)
-      : undefined
-    if (!earlier) {
+  // Read-only nodes show only a placeholder, so two different images would
+  // share a key: they are always reviewed afresh.
+  const selected = items.flatMap((entry, index) => {
+    if (isAssistantMessageTypeSelected(entry, options.config))
+      return [{ entry, key: keys[index] }]
+    plan.otherKinds += 1
+    return []
+  })
+  const earlier = selected.map(({ entry, key }) =>
+    scope && !entry.opaque ? cache?.lookup(scope, key, entry.id) : undefined,
+  )
+  // A model-run result is reused only with the start insertions decided
+  // alongside it: without that record (since removed, or its write failed)
+  // the item is reviewed again. Results seeded from accepted responses had
+  // no start insertions decided with them, so they are always kept.
+  const start = scope ? cache?.lookup(scope, START_KEY, null) : undefined
+  plan.startKnown = start !== undefined
+  for (const [index, { entry }] of selected.entries()) {
+    const decision = earlier[index]
+    if (!decision || (!decision.seeded && !start)) {
       plan.fresh.push(entry)
       continue
     }
     plan.reusedItemCount += 1
-    plan.reused.push(...earlier)
+    plan.reused.push(...decision.operations)
   }
-  if (scope && plan.reusedItemCount > 0) {
-    plan.reusedStart = cache?.lookup(scope, START_KEY, null) ?? []
-    plan.reused.unshift(...plan.reusedStart)
+  if (start && plan.reusedItemCount > 0) {
+    plan.reusedStart = start.operations
+    plan.reused.unshift(...start.operations)
   }
   planContext(plan, { item, config: options.config }, { cache, scope })
   return plan
@@ -627,8 +638,11 @@ function planNotes(
 ): Array<string> {
   const notes: Array<string> = []
   if (plan.reusedItemCount > 0) {
+    // Without known start insertions the model may still add some.
+    const start =
+      plan.startKnown ? " Do not insert at the very start again." : ""
     notes.push(
-      `(${plan.reusedItemCount} items handled earlier in this session are not shown; their changes are kept. Do not insert at the very start again.)`,
+      `(${plan.reusedItemCount} items handled earlier in this session are not shown; their changes are kept.${start})`,
     )
   }
   if (plan.otherKinds > 0) {

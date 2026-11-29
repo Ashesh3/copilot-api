@@ -9,6 +9,7 @@ import {
   SideNavSection,
 } from "@astryxdesign/core/SideNav"
 
+import { CacheStorageWarning } from "./components/CacheStorageWarning"
 import {
   ArrowRightLeftIcon,
   BugIcon,
@@ -183,7 +184,10 @@ export function Shell({ children }: { children: ReactNode }) {
         </SideNav>
       }
     >
-      {children}
+      <div className="shell-body">
+        <CacheStorageWarning />
+        <div className="shell-page">{children}</div>
+      </div>
     </AppShell>
   )
 }

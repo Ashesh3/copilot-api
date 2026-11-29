@@ -12,11 +12,7 @@ import {
   DEFAULT_ASSISTANT_SYSTEM_PROMPT,
 } from "~/lib/intercept/assistant-prompt"
 import { CanonicalEditError } from "~/lib/intercept/canonical"
-import {
-  CaptureBudgetError,
-  interceptEngine,
-  StaleRevisionError,
-} from "~/lib/intercept/engine"
+import { interceptEngine, StaleRevisionError } from "~/lib/intercept/engine"
 import { validateFilterRegex } from "~/lib/intercept/filters"
 import {
   INTERCEPT_ASSISTANT_EFFORTS,
@@ -190,16 +186,10 @@ async function readJsonBody<T>(
     : { ok: false, error: firstIssue(parsed.error, "Invalid request body") }
 }
 
-/**
- * 409: the item changed underneath. 413: capture memory cannot hold the edit.
- * 422: the edit cannot be written back.
- */
+/** 409: the item changed underneath. 422: the edit cannot be written back. */
 function editFailure(c: Context, error: unknown) {
   if (error instanceof StaleRevisionError) {
     return c.json({ error: error.message }, 409)
-  }
-  if (error instanceof CaptureBudgetError) {
-    return c.json({ error: error.message }, 413)
   }
   if (
     error instanceof CanonicalEditError

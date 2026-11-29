@@ -1,10 +1,39 @@
-import { createHash } from "node:crypto"
+import type { Database } from "bun:sqlite"
+
+import { createHash, randomUUID } from "node:crypto"
+
+import {
+  cacheDatabase,
+  defineCacheTable,
+  noteCacheWrite,
+  packJson,
+  tryCacheWrite,
+  unpackJson,
+} from "~/lib/cache-database"
 
 import type { AssistantDiffOp, CanonicalItem } from "./types"
 
-/** Bounds on what one Intercept session remembers. */
-const MAX_ENTRIES = 10_000
-const MAX_BYTES = 8 * 1024 * 1024
+const TABLE = "intercept_assist_cache"
+
+/**
+ * One row per generation and `scope:key` entry: the operations remembered
+ * for it (compressed; null when none), whether they were seeded from an
+ * accepted response rather than decided by a model run, and whether the
+ * entry was shown to the model as read-only context.
+ */
+defineCacheTable({
+  name: TABLE,
+  schema: [
+    `CREATE TABLE ${TABLE} (generation TEXT NOT NULL, entry TEXT NOT NULL, written_at_ms INTEGER NOT NULL, operations BLOB, seeded INTEGER NOT NULL DEFAULT 0, shown INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (generation, entry))`,
+    `CREATE INDEX ${TABLE}_age ON ${TABLE} (written_at_ms)`,
+  ],
+  idColumn: "entry",
+  ageColumn: "written_at_ms",
+  // Every generation belongs to an Intercept session, which a restart ends.
+  onOpen: (database) => {
+    database.run(`DELETE FROM ${TABLE}`)
+  },
+})
 
 /** Stands for the item an operation belongs to while it sits in the cache. */
 const SELF = ""
@@ -92,43 +121,65 @@ function readdress(
   })
 }
 
-interface CacheEntry {
+export interface RememberedDecision {
   operations: Array<AssistantDiffOp>
-  bytes: number
+  /**
+   * Seeded from a response the operator accepted, not decided by a model
+   * run, so no start insertions were decided with it.
+   */
+  seeded: boolean
 }
 
 /**
  * What AI Assist already decided for items during one Intercept session, so a
  * conversation that grows sends only its new items to the model. Results are
- * kept per item and scope (settings plus conversation, phase and protocol).
- * The engine starts a new cache when Intercept turns off or the assistant
- * settings change, so a run still in flight writes only into the old one.
- * Bounded, oldest first out.
+ * kept per item and scope (settings plus conversation, phase and protocol)
+ * in the cache database, under this instance's generation. The engine
+ * discards the cache and starts a new one when Intercept turns off or the
+ * assistant settings change, so a run still in flight that writes into the
+ * old one creates nothing.
  */
 export class AssistantSessionCache {
-  private readonly entries = new Map<string, CacheEntry>()
-  /** Items already shown to the model as read-only context. */
-  private readonly shown = new Set<string>()
-  private bytes = 0
+  private readonly generation = randomUUID()
+  private discarded = false
 
   get size(): number {
-    return this.entries.size
+    const row = cacheDatabase()
+      .query(
+        `SELECT COUNT(*) AS count FROM ${TABLE} WHERE generation = ? AND operations IS NOT NULL`,
+      )
+      .get(this.generation) as { count: number }
+    return row.count
   }
 
-  /** The operations remembered for an item, addressed to `itemId`. */
+  /**
+   * The decision remembered for an item, its operations addressed to
+   * `itemId`. Undefined when nothing is remembered; no operations is a
+   * decision to change nothing.
+   */
   lookup(
     scope: string,
     key: string,
     itemId: string | null,
-  ): Array<AssistantDiffOp> | undefined {
-    const entry = this.entries.get(`${scope}:${key}`)
-    if (!entry) return undefined
-    return itemId === null ?
-        entry.operations.map((op) => ({ ...op }))
-      : readdress(entry.operations, SELF, itemId)
+  ): RememberedDecision | undefined {
+    const row = cacheDatabase()
+      .query(
+        `SELECT operations, seeded FROM ${TABLE} WHERE generation = ? AND entry = ? AND operations IS NOT NULL`,
+      )
+      .get(this.generation, `${scope}:${key}`) as {
+      operations: Uint8Array
+      seeded: number
+    } | null
+    if (!row) return undefined
+    const operations = unpackJson(row.operations) as Array<AssistantDiffOp>
+    return {
+      operations:
+        itemId === null ? operations : readdress(operations, SELF, itemId),
+      seeded: row.seeded === 1,
+    }
   }
 
-  /** Remember the operations decided for an item (none is a decision too). */
+  /** Remember the operations a model run decided for an item (none is a decision too). */
   remember(
     scope: string,
     key: string,
@@ -138,20 +189,21 @@ export class AssistantSessionCache {
     },
   ): void {
     const { itemId, operations } = decision
-    const id = `${scope}:${key}`
-    this.drop(id)
-    const stored =
-      itemId === null ?
-        operations.map((op) => ({ ...op }))
-      : readdress(operations, itemId, SELF)
-    const bytes = id.length + JSON.stringify(stored).length
-    this.entries.set(id, { operations: stored, bytes })
-    this.bytes += bytes
-    this.evict()
+    const packed = packJson(
+      itemId === null ? operations : readdress(operations, itemId, SELF),
+    )
+    this.write("remember an AI Assist result", (database) => {
+      database
+        .query(
+          `INSERT INTO ${TABLE} (generation, entry, written_at_ms, operations) VALUES (?, ?, ?, ?) ON CONFLICT (generation, entry) DO UPDATE SET operations = excluded.operations, seeded = 0, written_at_ms = excluded.written_at_ms`,
+        )
+        .run(this.generation, `${scope}:${key}`, Date.now(), packed)
+      noteCacheWrite(packed.byteLength)
+    })
   }
 
   /**
-   * Record `items` that `settled` picks as handled with nothing left to
+   * Seed `items` that `settled` picks as handled with nothing left to
    * change, unless they already have a result. Keys count repeats across the
    * whole list, as a later held item's keys will.
    */
@@ -161,38 +213,59 @@ export class AssistantSessionCache {
     settled: (item: CanonicalItem, key: string) => boolean,
   ): void {
     const keys = itemCacheKeys(items)
-    for (const [index, item] of items.entries()) {
-      const key = keys[index]
-      if (!settled(item, key) || this.entries.has(`${scope}:${key}`)) continue
-      this.remember(scope, key, { itemId: item.id, operations: [] })
-    }
+    const none = packJson([])
+    this.write("remember settled AI Assist items", (database) => {
+      const statement = database.query(
+        `INSERT INTO ${TABLE} (generation, entry, written_at_ms, operations, seeded) VALUES (?, ?, ?, ?, 1) ON CONFLICT (generation, entry) DO UPDATE SET operations = excluded.operations, seeded = 1, written_at_ms = excluded.written_at_ms WHERE ${TABLE}.operations IS NULL`,
+      )
+      const now = Date.now()
+      database.transaction(() => {
+        for (const [index, item] of items.entries()) {
+          const key = keys[index]
+          if (settled(item, key)) {
+            statement.run(this.generation, `${scope}:${key}`, now, none)
+          }
+        }
+      })()
+    })
   }
 
   wasShown(scope: string, key: string): boolean {
-    return this.shown.has(`${scope}:${key}`)
+    const row = cacheDatabase()
+      .query(
+        `SELECT 1 AS shown FROM ${TABLE} WHERE generation = ? AND entry = ? AND shown = 1`,
+      )
+      .get(this.generation, `${scope}:${key}`)
+    return row !== null
   }
 
   markShown(scope: string, keys: ReadonlyArray<string>): void {
-    for (const key of keys) this.shown.add(`${scope}:${key}`)
-    while (this.shown.size > MAX_ENTRIES) {
-      const oldest = this.shown.values().next().value
-      if (oldest === undefined) break
-      this.shown.delete(oldest)
-    }
+    if (keys.length === 0) return
+    this.write("remember AI Assist context", (database) => {
+      const statement = database.query(
+        `INSERT INTO ${TABLE} (generation, entry, written_at_ms, shown) VALUES (?, ?, ?, 1) ON CONFLICT (generation, entry) DO UPDATE SET shown = 1`,
+      )
+      const now = Date.now()
+      database.transaction(() => {
+        for (const key of keys) {
+          statement.run(this.generation, `${scope}:${key}`, now)
+        }
+      })()
+    })
   }
 
-  private drop(id: string): void {
-    const entry = this.entries.get(id)
-    if (!entry) return
-    this.entries.delete(id)
-    this.bytes -= entry.bytes
+  /** End this generation: its records are deleted and later writes create none. */
+  discard(): void {
+    this.discarded = true
+    tryCacheWrite("discard AI Assist results", (database) => {
+      database
+        .query(`DELETE FROM ${TABLE} WHERE generation = ?`)
+        .run(this.generation)
+    })
   }
 
-  private evict(): void {
-    while (this.entries.size > MAX_ENTRIES || this.bytes > MAX_BYTES) {
-      const oldest = this.entries.keys().next().value
-      if (oldest === undefined) break
-      this.drop(oldest)
-    }
+  private write(label: string, write: (database: Database) => void): void {
+    if (this.discarded) return
+    tryCacheWrite(label, write)
   }
 }

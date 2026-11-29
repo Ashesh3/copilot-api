@@ -15,7 +15,11 @@ database was queried for this review. SQLite system objects and indexes
 are excluded from the count. Every baseline application table has a source
 consumer; none is wholly unused.
 
-LLM Debug remains outside the database. Usage/routing detail now has rolling
+LLM Debug, Intercept history, and the AI Assist cache live in the separate cache
+database (`copilot-api-cache.sqlite`), never in this one. Short-lived login and
+OAuth records (setup codes, device-login intents, authorization codes,
+dashboard and desktop sessions) stay here: each is consumed or revoked in the
+same transaction as the durable records it creates or protects. Usage/routing detail now has rolling
 24-hour retention, and retired operational detail is compacted or removed.
 Remaining proposals below are separate from the implemented retention policy.
 "Keep" means needed for the current feature and behavior; it does not mean every
@@ -59,7 +63,7 @@ installation uses that feature.
 
 Usage and routing have rolling 24-hour retention of minute detail; there is no
 seven-day rollup. Only lifetime scalar token/request/loss totals persist beyond
-the detail window. LLM Debug and Activity have no runtime database tables.
+the detail window. LLM Debug and Activity have no tables in this database.
 Startup and idle maintenance remove expired transient login records and compact
 old collection gaps. Cleanup uses minute boundaries and a 30-second maintenance
 cadence; locks, outages, or a stopped collector can defer it. Compatible imported
@@ -84,8 +88,8 @@ History idle maintenance renews process-run leases and prunes usage/routing deta
 
 ## LLM Debug correction and upgrade
 
-The [capture store](../src/lib/llm-debug-log.ts) and
-[capture budget](../src/lib/debug-capture.ts) now use process memory. Migration
+The [capture store](../src/lib/llm-debug-log.ts) keeps captures in the
+separate [cache database](../src/lib/cache-database.ts). Migration
 003 drops the old table and its generation metadata when the upgraded server
 initializes the local SQLite database. Database downloads and CLI archives exclude debug
 captures; [restore](../src/lib/storage/restore.ts) accepts schema-2 backups while

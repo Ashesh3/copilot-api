@@ -5,29 +5,6 @@ import {
 
 export { tapDebugResponse } from "~/lib/debug-response-tap"
 
-/** In-memory working set; large bodies spill to an anonymous temporary file. */
-export const DEBUG_CAPTURE_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
-let retainedBytes = 0
-
-export function debugCaptureMemoryUsage(): number {
-  return retainedBytes
-}
-
-export function reserveDebugCaptureMemory(bytes: number): boolean {
-  if (
-    bytes < 0
-    || !Number.isFinite(bytes)
-    || retainedBytes + bytes > DEBUG_CAPTURE_MEMORY_MAX_BYTES
-  )
-    return false
-  retainedBytes += bytes
-  return true
-}
-
-export function releaseDebugCaptureMemory(bytes: number): void {
-  retainedBytes -= bytes
-}
-
 export interface CapturedBody {
   body: string | null
   bodyBytes: number

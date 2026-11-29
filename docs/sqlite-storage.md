@@ -4,7 +4,9 @@ Accounts, provider secrets, settings, administrator and client credentials,
 usage, routing history, account percentages, and permanent conversation account
 assignments live in one local SQLite database. Persistence uses
 Bun's built-in `bun:sqlite` driver; no database service or external SQLite
-package is required. LLM Debug captures remain process-local. JSON is an API
+package is required. LLM Debug captures, Intercept history, and the AI Assist
+cache live in a separate cache database, `copilot-api-cache.sqlite` in the same
+directory, which exports and backups never include. JSON is an API
 format and an explicit legacy import source, not a parallel runtime store.
 See the [table review](database-table-review.md) for table purposes and retention.
 
@@ -136,8 +138,9 @@ consistent snapshot in a private `.database-export-*` directory inside
 connection before streaming the result,
 so a slow download does not hold the source snapshot open. Inference continues
 during snapshot creation and download. Completion, cancellation, and failure
-remove the temporary files. Unflushed telemetry and process-local debug captures
-are not committed database state and do not appear in the snapshot.
+remove the temporary files. Unflushed telemetry is not committed database
+state, and the cache database (LLM Debug captures, Intercept history, AI
+Assist cache) is a separate file: neither appears in the snapshot.
 
 ## Restore a database download
 
@@ -156,7 +159,10 @@ replacement directory or volume:
    to access it. The download is self-contained: do not copy old WAL/SHM files
    into the replacement. If reusing a stopped directory, first preserve its
    entire old database and sidecar set together, then ensure none of those old
-   sidecars remain alongside the replacement file.
+   sidecars remain alongside the replacement file. Delete the old cache
+   database there too (`copilot-api-cache.sqlite` and its sidecars): it holds
+   raw LLM Debug captures. A cache left by a different main database is
+   discarded unread at startup anyway.
 4. Validate the replacement file with SQLite's `PRAGMA integrity_check` through
    Bun's built-in driver. It must return `ok`. Configure `DATA_DIR` for the
    replacement directory or explicitly mount the replacement volume at
@@ -288,13 +294,12 @@ Only scalar lifetime token/request totals persist beyond that window. The usage
 API and dashboard expose Last 24 hours and Lifetime; five-hour and seven-day
 sections are removed, and no seven-day rollup is stored. Activity was removed
 in version 5.1.0. LLM Debug keeps original request/response text, headers, URLs,
-and errors only in the
-serving process's capture store. Successful captures expire ten minutes after
-`startedAt`; other statuses expire after one hour. The store is capped at 2,000
-entries and a shared 1 GiB reservation budget. Capacity eviction removes the
-oldest successful entries first, then the oldest remaining entries, including
-failures. A single oversized capture cannot exceed the budget. The dashboard
-reports eviction and skipped-capture counts. Clear and restart remove captures.
+and errors compressed in the cache database. Successful captures expire ten
+minutes after `startedAt`; other statuses expire after one hour. When the cache
+database passes 5 GB on disk, its oldest records are removed first, and the
+dashboard warns from 4 GB. Captures survive a restart until they expire; clear
+removes them. Deleting the cache file while the server is stopped loses only
+those records.
 
 Migration `003` removes persistent debug captures, `004` adds account integration
 IDs, `005` drops Activity, and `006` prunes usage/routing detail to 24 hours and

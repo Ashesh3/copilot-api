@@ -3,11 +3,6 @@ import { open, unlink, type FileHandle } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import {
-  releaseDebugCaptureMemory,
-  reserveDebugCaptureMemory,
-} from "~/lib/debug-capture"
-
 const SPOOL_THRESHOLD = 1024 * 1024
 const READ_CHUNK_BYTES = 64 * 1024
 
@@ -27,23 +22,19 @@ function decodeText(
   }
 }
 
-/** A temporary capture buffer; durable history remains in the selected backend. */
+/** Per-capture scratch while a body is read; large bodies spill to an anonymous temporary file. */
 export class DebugCaptureBuffer {
   private chunks: Array<Uint8Array> = []
-  private reservedBytes = 0
   private bufferedBytes = 0
   private file: FileHandle | undefined
   private fileBytes = 0
   private path: string | undefined
 
   async append(chunk: Uint8Array): Promise<void> {
-    const reservation = chunk.byteLength * 4
     if (
       !this.file
       && this.bufferedBytes + chunk.byteLength <= SPOOL_THRESHOLD
-      && reserveDebugCaptureMemory(reservation)
     ) {
-      this.reservedBytes += reservation
       this.bufferedBytes += chunk.byteLength
       this.chunks.push(chunk.slice())
       return
@@ -57,7 +48,8 @@ export class DebugCaptureBuffer {
       await unlink(this.path)
       this.path = undefined
       for (const buffered of this.chunks) await this.write(buffered)
-      this.releaseChunks()
+      this.chunks.length = 0
+      this.bufferedBytes = 0
     }
     await this.write(chunk)
   }
@@ -99,15 +91,8 @@ export class DebugCaptureBuffer {
     return parts.join("")
   }
 
-  private releaseChunks(): void {
-    this.chunks.length = 0
-    releaseDebugCaptureMemory(this.reservedBytes)
-    this.reservedBytes = 0
-    this.bufferedBytes = 0
-  }
-
   async close(): Promise<void> {
-    this.releaseChunks()
+    this.chunks.length = 0
     try {
       await this.file?.close()
     } finally {

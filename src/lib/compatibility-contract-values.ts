@@ -42,7 +42,8 @@ export const STREAM_BEHAVIOR_CONTRACT = [
 export const SESSION_TOKEN_PRIVACY_CONTRACT = [
   {
     surface: "Administrator-only LLM Debug",
-    behavior: "session token value is retained in raw capture",
+    behavior:
+      "session token value is retained in raw captures in the private cache database until they expire",
   },
   {
     surface: "Ordinary handler logs",
@@ -51,7 +52,7 @@ export const SESSION_TOKEN_PRIVACY_CONTRACT = [
   {
     surface: "Database export",
     behavior:
-      "complete stored database, including secrets; transient session tokens are not persisted",
+      "complete main database, including secrets; session tokens are never stored there, and the cache database is not exported",
   },
   {
     surface: "Inference forwarding",

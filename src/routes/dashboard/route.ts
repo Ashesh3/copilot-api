@@ -60,6 +60,7 @@ import {
   dashboardAuthRoutes,
   getRefreshedSessionCookieHeaders,
 } from "./auth-route"
+import { handleGetCacheStatus } from "./cache-status"
 import { handleSetCodexCleanupModel } from "./codex-cleanup-settings"
 import {
   createDashboardCredentialRoutes,
@@ -102,6 +103,11 @@ dashboardRoutes.get("/", (c) => {
 })
 
 dashboardRoutes.route("/auth", dashboardAuthRoutes)
+
+// Polled in the background on every page, so it must not keep an idle
+// session alive: it checks the session itself instead of the middleware
+// below, which renews it.
+dashboardRoutes.get("/api/cache", handleGetCacheStatus)
 
 dashboardRoutes.use("/api/*", async (c, next) => {
   if (/\/api\/(?:llm-debug|intercept)(?:\/|$)/.test(c.req.path))

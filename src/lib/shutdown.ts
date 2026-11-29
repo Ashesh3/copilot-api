@@ -1,5 +1,6 @@
 import * as Sentry from "@sentry/bun"
 
+import { closeCacheDatabase } from "~/lib/cache-database"
 import { withStorageDeadline } from "~/lib/storage/operation-budget"
 import { closeStorageRuntime } from "~/lib/storage/runtime"
 import { peekHistoryRuntime } from "~/lib/telemetry-writer"
@@ -90,7 +91,10 @@ export function installShutdown(
     flush: async (budget) => {
       await peekHistoryRuntime()?.close(budget)
     },
-    closeStorage: closeStorageRuntime,
+    closeStorage: async () => {
+      closeCacheDatabase()
+      await closeStorageRuntime()
+    },
     closeMonitoring: async () => {
       await Sentry.close(500)
     },
