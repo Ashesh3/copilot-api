@@ -21,6 +21,7 @@ import { validateFilterRegex } from "~/lib/intercept/filters"
 import {
   INTERCEPT_ASSISTANT_EFFORTS,
   INTERCEPT_ASSISTANT_KINDS,
+  INTERCEPT_ASSISTANT_MESSAGE_TYPES,
 } from "~/lib/intercept/types"
 
 const filterConditionSchema = z
@@ -74,15 +75,24 @@ const configPatchSchema = z.object({
       autopilot: z.enum(["off", "request", "response", "both"]).default("off"),
       model: z.string().max(256),
       reasoningEffort: z.enum(INTERCEPT_ASSISTANT_EFFORTS),
-      messageKinds: z
-        .array(z.enum(INTERCEPT_ASSISTANT_KINDS))
-        .min(1, "Choose at least one message type for AI Assist"),
+      messageKinds: z.array(z.enum(INTERCEPT_ASSISTANT_KINDS)),
+      messageTypes: z
+        .array(z.enum(INTERCEPT_ASSISTANT_MESSAGE_TYPES))
+        .optional(),
       systemPrompt: z.string().max(16000),
       instructionMode: z.enum(["shared", "separate"]),
       sharedInstruction: z.string().max(16000),
       requestInstruction: z.string().max(16000),
       responseInstruction: z.string().max(16000),
     })
+    .refine(
+      (assistant) =>
+        assistant.messageTypes !== undefined
+        || assistant.messageKinds.length > 0,
+      {
+        message: "Choose at least one message type for AI Assist",
+      },
+    )
     .optional(),
 })
 
@@ -101,6 +111,7 @@ const canonicalItemSchema = z.object({
   role: z.string().optional(),
   label: z.string(),
   content: z.string(),
+  messageType: z.enum(INTERCEPT_ASSISTANT_MESSAGE_TYPES).optional(),
   toolName: z.string().optional(),
   toolCallId: z.string().optional(),
   toolArguments: z.string().optional(),

@@ -29,6 +29,7 @@ export function itemCacheKeys(
     const fingerprint = digest(
       JSON.stringify([
         item.kind,
+        item.messageType ?? item.kind,
         item.role ?? "",
         item.toolName ?? "",
         item.toolCallId ?? "",
@@ -55,6 +56,7 @@ export function assistantCacheScope(settings: {
   systemPrompt: string
   instruction: string
   messageKinds: ReadonlyArray<string>
+  messageTypes?: ReadonlyArray<string>
   conversation: string
   phase: string
   protocol: string
@@ -66,6 +68,9 @@ export function assistantCacheScope(settings: {
       settings.systemPrompt,
       settings.instruction,
       [...settings.messageKinds].sort(),
+      settings.messageTypes === undefined ?
+        null
+      : [...settings.messageTypes].sort(),
       settings.conversation,
       settings.phase,
       settings.protocol,

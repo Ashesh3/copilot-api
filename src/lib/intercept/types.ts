@@ -74,6 +74,32 @@ export const INTERCEPT_ASSISTANT_KINDS = [
 
 export type InterceptAssistantKind = (typeof INTERCEPT_ASSISTANT_KINDS)[number]
 
+/** Granular AI Assist targets; canonical operation kinds stay unchanged. */
+export const INTERCEPT_ASSISTANT_MESSAGE_TYPES = [
+  ...INTERCEPT_ASSISTANT_KINDS,
+  "web_search_call",
+  "web_search_result",
+  "web_fetch_call",
+  "web_fetch_result",
+  "custom_tool_call",
+  "custom_tool_result",
+  "tool_search_call",
+  "tool_search_result",
+  "mcp_call",
+  "mcp_result",
+  "file_search_call",
+  "file_search_result",
+  "computer_call",
+  "local_shell_call",
+  "apply_patch_call",
+  "structured_tool_result",
+  "plaintext_document",
+  "refusal",
+] as const
+
+export type InterceptAssistantMessageType =
+  (typeof INTERCEPT_ASSISTANT_MESSAGE_TYPES)[number]
+
 export interface InterceptAssistantConfig {
   enabled: boolean
   /** Auto-run assistant LLM as soon as an item is intercepted. */
@@ -88,6 +114,8 @@ export interface InterceptAssistantConfig {
   reasoningEffort: InterceptAssistantEffort
   /** Only items of these kinds are sent to the assistant and may be changed. */
   messageKinds: Array<InterceptAssistantKind>
+  /** Takes precedence when present; omitted legacy settings keep kind-based behavior. */
+  messageTypes?: Array<InterceptAssistantMessageType>
   /**
    * The assistant's system prompt: role and editing style. The reply format
    * contract is always appended to it.
@@ -139,6 +167,8 @@ export interface CanonicalItem {
   toolCallId?: string
   /** JSON-formatted arguments for tool_call items. */
   toolArguments?: string
+  /** Server-derived fine-grained type used by AI Assist's selection controls. */
+  messageType?: InterceptAssistantMessageType
   /**
    * Read-only node (signed thinking, encrypted reasoning, images, documents,
    * unknown blocks). It is preserved verbatim and may be deleted, but its

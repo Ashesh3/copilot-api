@@ -473,6 +473,120 @@ function listModel(): void {
   }
 }
 
+function nativeWebConversation(withPrefix = false): InterceptPendingItem {
+  const search = {
+    id: "ws_native_assist",
+    type: "web_search_call",
+    status: "completed",
+    action: {
+      type: "search",
+      query: "old query",
+      sources: [
+        { type: "url", url: "https://example.test", snippet: "old snippet" },
+      ],
+    },
+  }
+  const body = JSON.stringify({
+    model: "client-model",
+    input:
+      withPrefix ?
+        [
+          { type: "message", role: "user", content: "unselected prefix" },
+          search,
+        ]
+      : [search],
+  })
+  return {
+    ...heldItem(),
+    path: "/responses",
+    sessionId: "native-web-session",
+    originalBody: body,
+    currentBody: body,
+    canonical: parseCanonicalView({
+      path: "/responses",
+      phase: "request",
+      body,
+    }),
+  }
+}
+
+test("tool-result-only AI Assist sees and serializes native search results", async () => {
+  const prompts = respondInTurn([
+    JSON.stringify({
+      summary: "Changed the source snippet.",
+      operations: [
+        {
+          op: "edit",
+          id: "in-0-result",
+          find: "old snippet",
+          replace: "new snippet",
+        },
+      ],
+    }),
+  ])
+  listModel()
+  const suggestion = await runInterceptAssistant({
+    item: nativeWebConversation(),
+    config: {
+      ...ASSISTANT,
+      model: "responses-model",
+      messageKinds: ["tool_result"],
+    },
+  })
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toContain("old snippet")
+  expect(prompts[0]).not.toContain("old query")
+  expect(suggestion.previewBody).toContain("new snippet")
+  expect(suggestion.previewBody).toContain("old query")
+  expect(suggestion.previewBody).toContain('"type":"web_search_call"')
+})
+
+test("AI Assist readdresses cached native call and result edits when history grows", async () => {
+  const prompts = respondInTurn([
+    JSON.stringify({
+      summary: "Changed the query and source snippet.",
+      operations: [
+        { op: "edit", id: "in-0", find: "old query", replace: "new query" },
+        {
+          op: "edit",
+          id: "in-0-result",
+          find: "old snippet",
+          replace: "new snippet",
+        },
+      ],
+    }),
+  ])
+  const cache = new AssistantSessionCache()
+  const config: InterceptAssistantConfig = {
+    ...ASSISTANT,
+    model: "responses-model",
+    messageKinds: ["tool_call", "tool_result"],
+  }
+  listModel()
+  await runInterceptAssistant({ item: nativeWebConversation(), config, cache })
+  listModel()
+  const reused = await runInterceptAssistant({
+    item: nativeWebConversation(true),
+    config,
+    cache,
+  })
+  expect(prompts).toHaveLength(1)
+  expect(reused.reusedItemCount).toBe(2)
+  expect(reused.reusedOperationCount).toBe(2)
+  expect(reused.operations).toEqual([
+    { op: "edit", id: "in-1", find: "old query", replace: "new query" },
+    {
+      op: "edit",
+      id: "in-1-result",
+      find: "old snippet",
+      replace: "new snippet",
+    },
+  ])
+  expect(reused.previewBody).toContain("new query")
+  expect(reused.previewBody).toContain("new snippet")
+  expect(reused.previewBody).toContain("unselected prefix")
+})
+
 test("a growing conversation sends only its new messages and reuses earlier results", async () => {
   const prompts = respondInTurn([
     JSON.stringify({
