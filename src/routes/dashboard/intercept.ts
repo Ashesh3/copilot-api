@@ -147,15 +147,17 @@ export async function handleUpdateInterceptConfig(c: Context) {
   if (!body.ok) return c.json({ error: body.error }, 400)
   // The schema also rejects invalid regex rules, so a saved rule always runs.
   const { enabled, ...settings } = body.value ?? {}
-  // Settings are saved first, so what runs is what the next start loads.
-  // The on/off switch is not saved: Intercept always starts off.
+  // The on/off switch is not saved (Intercept always starts off), so it
+  // applies at once, in request order: a toggle never waits behind, or is
+  // undone by, an earlier request's save.
+  if (enabled !== undefined) interceptEngine.updateConfig({ enabled })
+  // Other settings are saved first, so what runs is what the next start loads.
   if (Object.keys(settings).length > 0)
     interceptEngine.applySavedSettings(await saveInterceptSettings(settings))
-  const config =
-    enabled === undefined ?
-      interceptEngine.getConfig()
-    : interceptEngine.updateConfig({ enabled })
-  return c.json({ config, snapshot: interceptEngine.getSnapshot() })
+  return c.json({
+    config: interceptEngine.getConfig(),
+    snapshot: interceptEngine.getSnapshot(),
+  })
 }
 
 export function handleGetInterceptItem(c: Context) {

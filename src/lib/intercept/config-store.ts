@@ -94,9 +94,9 @@ function savedSettingsIn(snapshot: RuntimeSnapshot): InterceptSettings {
 /**
  * Keeps `engine` on the committed settings: now, and with every newer
  * snapshot as storage publishes it. A save whose confirmation failed after
- * it committed takes effect as soon as anything publishes it, before any
- * held item's timer can act on the old settings. Returns a function that
- * stops following.
+ * it committed takes effect when the snapshot is next published, which the
+ * next admitted request or readiness probe does; until then the running
+ * settings stay as they were. Returns a function that stops following.
  */
 export function followSavedInterceptSettings(
   engine: InterceptEngine,
@@ -110,9 +110,10 @@ export function followSavedInterceptSettings(
 }
 
 /**
- * Saves `patch` over the saved settings and returns the result. The update
- * runs on the latest saved settings, so concurrent patches keep each
- * other's changes.
+ * Saves `patch` over the saved settings. The update runs on the latest saved
+ * settings, so concurrent patches keep each other's changes. Returns the
+ * newest committed settings, which can already include a later writer's
+ * change, never an older state than storage publishes.
  */
 export async function saveInterceptSettings(
   patch: InterceptSettingsPatch,
@@ -126,5 +127,8 @@ export async function saveInterceptSettings(
       ),
     ),
   }))
-  return storedInterceptSettings(committed.intercept)
+  const runtime = peekStorageRuntime()
+  return runtime ?
+      savedSettingsIn(runtime.snapshot.get())
+    : storedInterceptSettings(committed.intercept)
 }
