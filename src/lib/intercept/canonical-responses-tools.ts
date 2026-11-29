@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util"
+
 import { isRecord } from "~/lib/native-passthrough"
 
 import type { NativeJsonOptions } from "./canonical-native-web-json"
@@ -33,9 +35,15 @@ const SEARCHING_STATUSES = new Set(["searching", "completed"])
 function unsupportedEventFields(
   event: JsonRecord,
   field: string | undefined,
+  allowPadding = false,
 ): boolean {
   return Object.keys(event).some(
-    (key) => !STREAM_ADDRESS_FIELDS.has(key) && key !== field,
+    (key) =>
+      !STREAM_ADDRESS_FIELDS.has(key)
+      && key !== field
+      && (!allowPadding
+        || key !== "obfuscation"
+        || typeof event[key] !== "string"),
   )
 }
 
@@ -397,23 +405,221 @@ function correlatedStreamItem(
   return found.length === 1 ? found[0] : undefined
 }
 
+interface CustomInputEvidence {
+  alias?: string
+  text: string
+  hasDelta: boolean
+  done: boolean
+}
+
+export type ResponsesCustomInputs = Map<number, CustomInputEvidence>
+
+export function addResponsesCustomStreamItem(
+  calls: Map<number, JsonRecord>,
+  index: number,
+  item: JsonRecord,
+): string | undefined {
+  if (!Number.isSafeInteger(index) || index < 0)
+    return "The custom tool item has an invalid stream index; structured edits are disabled."
+  if (calls.has(index))
+    return "The stream repeats a custom tool item at an occupied index; structured edits are disabled."
+  calls.set(index, { ...item })
+  return undefined
+}
+
+export function recordResponsesDoneItem(
+  items: Map<number, unknown>,
+  event: JsonRecord,
+): string | undefined {
+  const index = event.output_index
+  if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0)
+    return "The completed item has an invalid stream index; structured edits are disabled."
+  if (items.has(index) && !isDeepStrictEqual(items.get(index), event.item))
+    return "The stream contains conflicting completed items; structured edits are disabled."
+  items.set(index, event.item)
+  return undefined
+}
+
+export function responsesTerminalOutputsDisagree(
+  before: JsonRecord | undefined,
+  after: JsonRecord,
+): boolean {
+  return Boolean(
+    before
+      && isRecord(before.response)
+      && isRecord(after.response)
+      && !isDeepStrictEqual(before.response.output, after.response.output),
+  )
+}
+
+function customStreamEntry(
+  calls: ReadonlyMap<number, JsonRecord>,
+  event: JsonRecord,
+): [number, JsonRecord] | undefined {
+  const exact = correlatedStreamItem(calls, event)
+  if (exact) return [...calls].find(([, item]) => item === exact)
+  // Copilot may use a native ctc_ ID here and an opaque ID on the item.
+  // This index-based association remains provisional until raw snapshots agree.
+  if (
+    typeof event.item_id !== "string"
+    || !event.item_id
+    || typeof event.output_index !== "number"
+    || !Number.isSafeInteger(event.output_index)
+    || event.output_index < 0
+  )
+    return undefined
+  const call = calls.get(event.output_index)
+  return call && asString(call.id) ? [event.output_index, call] : undefined
+}
+
+function appendCustomInput(
+  evidence: CustomInputEvidence,
+  value: string,
+  done: boolean,
+): string | undefined {
+  if (done) {
+    if ((evidence.hasDelta || evidence.done) && evidence.text !== value)
+      return "Custom tool input snapshots disagree; structured edits are disabled."
+    evidence.text = value
+    evidence.done = true
+  } else {
+    if (evidence.done)
+      return "Custom tool input continues after its done event; structured edits are disabled."
+    evidence.text += value
+    evidence.hasDelta = true
+  }
+  return undefined
+}
+
 /** Reconstruction consumes received raw strings even when their editor is opaque. */
 export function accumulateResponsesCustomInput(
   calls: ReadonlyMap<number, JsonRecord>,
   event: JsonRecord,
+  inputs: ResponsesCustomInputs,
 ): string | undefined {
-  const call = correlatedStreamItem(calls, event)
-  if (!call)
+  const entry = customStreamEntry(calls, event)
+  if (!entry)
     return "The custom tool input event cannot be correlated to its native call; structured edits are disabled."
+  const [index, call] = entry
   const done = event.type === "response.custom_tool_call_input.done"
-  if (unsupportedEventFields(event, done ? "input" : "delta"))
+  if (unsupportedEventFields(event, done ? "input" : "delta", true))
     return "The custom tool input event contains unsupported metadata; structured edits are disabled."
   const value = done ? event.input : event.delta
   if (typeof value !== "string")
     return "A custom tool input event contains a non-string payload; structured edits are disabled."
   if (call.input !== undefined && typeof call.input !== "string")
     return "Custom tool input events conflict with an unsupported payload type; structured edits are disabled."
-  call.input = done ? value : (asString(call.input) ?? "") + value
+  const evidence = inputs.get(index) ?? {
+    text: asString(call.input) ?? "",
+    hasDelta: false,
+    done: false,
+  }
+  if (typeof event.item_id === "string" && event.item_id !== call.id) {
+    if (evidence.alias && evidence.alias !== event.item_id)
+      return "The custom tool input event changes its native alias; structured edits are disabled."
+    evidence.alias = event.item_id
+  }
+  inputs.set(index, evidence)
+  const error = appendCustomInput(evidence, value, done)
+  if (error) return error
+  call.input = evidence.text
+  return undefined
+}
+
+function customSnapshotMatches(
+  call: JsonRecord,
+  evidence: CustomInputEvidence,
+  snapshot: unknown,
+): boolean {
+  return (
+    isRecord(snapshot)
+    && snapshot.type === "custom_tool_call"
+    && (call.id === undefined || snapshot.id === call.id)
+    && typeof snapshot.input === "string"
+    && snapshot.input === evidence.text
+    && isDeepStrictEqual(
+      customProtectedMetadata(call),
+      customProtectedMetadata(snapshot),
+    )
+    && ["call_id", "name", "namespace"].every(
+      (field) =>
+        call[field] === snapshot[field]
+        || (!evidence.alias && call[field] === undefined),
+    )
+  )
+}
+
+function customProtectedMetadata(item: JsonRecord): JsonRecord {
+  return Object.fromEntries(
+    Object.entries(item).filter(([key]) => {
+      const normalized = key.replaceAll("_", "").toLowerCase()
+      return (
+        normalized.startsWith("encrypted") || normalized.endsWith("signature")
+      )
+    }),
+  )
+}
+
+function customAliasCollides(
+  alias: string,
+  index: number,
+  scope: {
+    items: ReadonlyArray<[number, unknown]>
+    inputs: ResponsesCustomInputs
+  },
+): boolean {
+  const { items, inputs } = scope
+  return (
+    items.some(
+      ([otherIndex, item]) =>
+        otherIndex !== index
+        && isRecord(item)
+        && (item.id === alias || item.call_id === alias),
+    )
+    || [...inputs].some(
+      ([otherIndex, input]) => otherIndex !== index && input.alias === alias,
+    )
+  )
+}
+
+/** An alternate ID needs independent complete payloads, never our fallback copy. */
+export function validateResponsesCustomInputs(
+  calls: ReadonlyMap<number, JsonRecord>,
+  inputs: ResponsesCustomInputs,
+  completed: {
+    doneItems: ReadonlyMap<number, unknown>
+    terminal: JsonRecord | undefined
+  },
+): string | undefined {
+  const { doneItems, terminal } = completed
+  const output = asArray(terminal?.output)
+  const items: Array<[number, unknown]> = [
+    ...calls,
+    ...doneItems,
+    ...output.entries(),
+  ]
+  for (const [index, evidence] of inputs) {
+    const call = calls.get(index)
+    const snapshots: Array<unknown> = []
+    if (doneItems.has(index)) snapshots.push(doneItems.get(index))
+    if (index < output.length) snapshots.push(output[index])
+    if (
+      !call
+      || (output.length > 0 && index >= output.length)
+      || snapshots.some(
+        (snapshot) => !customSnapshotMatches(call, evidence, snapshot),
+      )
+    )
+      return "Custom tool input and completed native snapshots disagree; structured edits are disabled."
+    if (
+      evidence.alias
+      && (snapshots.length === 0
+        || !asString(call.call_id)
+        || !asString(call.name)
+        || customAliasCollides(evidence.alias, index, { items, inputs }))
+    )
+      return "The custom tool input alias cannot be verified against its native call; structured edits are disabled."
+  }
   return undefined
 }
 

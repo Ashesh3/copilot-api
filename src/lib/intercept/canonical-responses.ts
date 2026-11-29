@@ -11,17 +11,22 @@ import {
 } from "./canonical-responses-builtins"
 import {
   accumulateResponsesCustomInput,
+  addResponsesCustomStreamItem,
   emitResponsesBuiltinStreamItem,
   emitResponsesCustomToolCall,
   isResponsesBuiltinStreamEvent,
   parseResponsesNativeTool,
   patchResponsesNativeTool,
+  recordResponsesDoneItem,
   responsesMessagePart,
   responsesNativeMessageType,
   responsesOutputText as outputText,
   responsesPartTextField as partTextField,
+  responsesTerminalOutputsDisagree,
+  type ResponsesCustomInputs,
   validateResponsesNativeTools,
   validateResponsesBuiltinStreamEvents,
+  validateResponsesCustomInputs,
 } from "./canonical-responses-tools"
 import {
   asArray,
@@ -579,6 +584,7 @@ export function parseResponsesStream(
   let firstSequence: number | undefined
   const doneItems = new Map<number, unknown>()
   const customCalls = new Map<number, JsonRecord>()
+  const customInputs: ResponsesCustomInputs = new Map()
   const nativeEvents: Array<JsonRecord> = []
 
   for (const ev of events) {
@@ -605,21 +611,20 @@ export function parseResponsesStream(
       && isRecord(payload.item)
       && payload.item.type === "custom_tool_call"
     ) {
-      if (
-        !Number.isSafeInteger(payload.output_index)
-        || payload.output_index < 0
+      readOnlyReason ??= addResponsesCustomStreamItem(
+        customCalls,
+        payload.output_index,
+        payload.item,
       )
-        readOnlyReason ??=
-          "The custom tool item has an invalid stream index; structured edits are disabled."
-      else customCalls.set(payload.output_index, { ...payload.item })
     } else if (
       type === "response.custom_tool_call_input.delta"
       || type === "response.custom_tool_call_input.done"
     ) {
-      readOnlyReason ??= accumulateResponsesCustomInput(customCalls, {
-        ...payload,
-        type,
-      })
+      readOnlyReason ??= accumulateResponsesCustomInput(
+        customCalls,
+        { ...payload, type },
+        customInputs,
+      )
     } else if (type.startsWith("response.custom_tool_call_input.")) {
       readOnlyReason ??=
         "The custom tool input stream contains an unsupported event; structured edits are disabled."
@@ -627,9 +632,13 @@ export function parseResponsesStream(
       type === "response.output_item.done"
       && typeof payload.output_index === "number"
     ) {
-      doneItems.set(payload.output_index, payload.item)
-    } else if (TERMINAL_EVENTS.has(type)) terminal = { type, payload }
-    else if (type === "error") {
+      readOnlyReason ??= recordResponsesDoneItem(doneItems, payload)
+    } else if (TERMINAL_EVENTS.has(type)) {
+      if (responsesTerminalOutputsDisagree(terminal?.payload, payload))
+        readOnlyReason ??=
+          "The stream contains conflicting terminal output; structured edits are disabled."
+      terminal = { type, payload }
+    } else if (type === "error") {
       readOnlyReason ??=
         "The stream contains an error event that structured edits cannot reproduce."
     }
@@ -641,6 +650,10 @@ export function parseResponsesStream(
     readOnlyReason ??=
       "The stream ended before a terminal response event (truncated); structured edits are disabled."
   }
+  readOnlyReason ??= validateResponsesCustomInputs(customCalls, customInputs, {
+    doneItems,
+    terminal: terminalResponse,
+  })
   const createdResponse = isRecord(created?.response) ? created.response : {}
   const final: JsonRecord = { ...(terminalResponse ?? createdResponse) }
   const completeItems = new Map([...customCalls, ...doneItems])
