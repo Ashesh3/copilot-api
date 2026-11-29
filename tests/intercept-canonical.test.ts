@@ -632,7 +632,7 @@ describe("Responses requests", () => {
   const body = JSON.stringify(original)
   const parsed = view("/responses", "request", body)
 
-  test("encrypted reasoning and unknown items are opaque, never dropped", () => {
+  test("encrypted reasoning stays opaque while hosted search actions are editable", () => {
     expect(parsed.items.map((i) => i.id)).toEqual([
       "sys-0",
       "in-0-p-0",
@@ -643,8 +643,11 @@ describe("Responses requests", () => {
       "in-4",
     ])
     expect(itemById(parsed, "in-1").opaque).toBe(true)
-    expect(itemById(parsed, "in-4").opaque).toBe(true)
-    expect(itemById(parsed, "in-4").content).toBe("[web_search_call]")
+    expect(itemById(parsed, "in-4").kind).toBe("tool_call")
+    expect(itemById(parsed, "in-4").opaque).toBeUndefined()
+    expect(JSON.parse(itemById(parsed, "in-4").toolArguments ?? "")).toEqual({
+      query: "x",
+    })
   })
 
   test("editing function_call arguments preserves namespace and ids", () => {

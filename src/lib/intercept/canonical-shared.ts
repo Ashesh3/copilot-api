@@ -90,7 +90,9 @@ export type NodeRef =
   /** A Chat message's reasoning fields. */
   | { t: "think" }
   /** Element `j` of a Chat message's `tool_calls`. */
-  | { t: "tc"; j: number }
+  | { t: "tc"; j: number; custom?: true }
+  /** A Chat message's dedicated plaintext refusal field. */
+  | { t: "refusal" }
   /** The container node itself (non-message Responses items). */
   | { t: "node" }
 
@@ -129,6 +131,26 @@ function fieldsDiffer(orig: CanonicalItem, item: CanonicalItem): boolean {
   )
 }
 
+function validateMessageType(
+  item: CanonicalItem,
+  original?: CanonicalItem,
+): void {
+  if (item.messageType === undefined) return
+  if (!original && item.messageType !== item.kind) {
+    throw new CanonicalEditError(
+      "Native message-type metadata cannot be assigned to an inserted item.",
+    )
+  }
+  if (
+    original
+    && item.messageType !== (original.messageType ?? original.kind)
+  ) {
+    throw new CanonicalEditError(
+      "An existing item's message type is server-derived and cannot change.",
+    )
+  }
+}
+
 /**
  * Matches edited items against the parse of the body they will patch. Items
  * whose ID is unknown, or whose kind changed, become insertions.
@@ -148,6 +170,7 @@ export function classifyEdits(
     }
     seen.add(item.id)
     const orig = byId.get(item.id)
+    validateMessageType(item, orig?.item)
     if (!orig) {
       if (item.opaque) {
         throw new CanonicalEditError(

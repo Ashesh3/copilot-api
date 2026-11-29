@@ -28,6 +28,11 @@ import {
   parseCanonicalView,
   serializeCanonicalItemsToBody,
 } from "./canonical"
+import {
+  isAssistantMessageTypeSelected,
+  selectedAssistantInsertionKinds,
+  selectedAssistantMessageTypes,
+} from "./message-types"
 import { INTERCEPT_ASSISTANT_KINDS } from "./types"
 
 /** Operations that cannot be applied to the item they were written for. */
@@ -64,6 +69,7 @@ function renderItem(
   truncated: boolean,
 ): ProjectedItem {
   const meta = [`id=${item.id}`, `kind=${item.kind}`]
+  if (item.messageType) meta.push(`message_type=${item.messageType}`)
   if (item.toolName) meta.push(`tool=${item.toolName}`)
   if (item.toolCallId) meta.push(`call_id=${item.toolCallId}`)
   if (item.opaque) meta.push("read-only")
@@ -524,6 +530,7 @@ export function assistantRunScope(
     systemPrompt: options.config.systemPrompt,
     instruction: runInstruction(options),
     messageKinds: options.config.messageKinds,
+    messageTypes: options.config.messageTypes,
     conversation: item.sessionId,
     phase: item.phase,
     protocol: item.canonical.protocol,
@@ -552,14 +559,14 @@ interface AssistantPlan {
 
 function planContext(
   plan: AssistantPlan,
-  options: { item: InterceptPendingItem; kinds: ReadonlySet<string> },
+  options: { item: InterceptPendingItem; config: InterceptAssistantConfig },
   memory: { cache?: AssistantSessionCache; scope?: string },
 ): void {
   const context = options.item.requestContext?.canonical.items ?? []
   const keys = itemCacheKeys(context)
   const { cache, scope } = memory
   for (const [index, entry] of context.entries()) {
-    if (!options.kinds.has(entry.kind)) continue
+    if (!isAssistantMessageTypeSelected(entry, options.config)) continue
     const key = keys[index]
     const seen =
       cache && scope && !entry.opaque ?
@@ -578,7 +585,6 @@ function planAssistantRun(
 ): AssistantPlan {
   const { item } = options
   const cache = options.fresh || !scope ? undefined : options.cache
-  const kinds = new Set<string>(options.config.messageKinds)
   const items = item.canonical.items
   const keys = itemCacheKeys(items)
   const plan: AssistantPlan = {
@@ -595,7 +601,8 @@ function planAssistantRun(
   // Read-only nodes show only a placeholder, so two different images would
   // share a key: they are always reviewed afresh.
   const selected = items.flatMap((entry, index) => {
-    if (kinds.has(entry.kind)) return [{ entry, key: keys[index] }]
+    if (isAssistantMessageTypeSelected(entry, options.config))
+      return [{ entry, key: keys[index] }]
     plan.otherKinds += 1
     return []
   })
@@ -621,13 +628,13 @@ function planAssistantRun(
     plan.reusedStart = start.operations
     plan.reused.unshift(...start.operations)
   }
-  planContext(plan, { item, kinds }, { cache, scope })
+  planContext(plan, { item, config: options.config }, { cache, scope })
   return plan
 }
 
 function planNotes(
   plan: AssistantPlan,
-  kinds: ReadonlyArray<string>,
+  config: InterceptAssistantConfig,
 ): Array<string> {
   const notes: Array<string> = []
   if (plan.reusedItemCount > 0) {
@@ -641,9 +648,17 @@ function planNotes(
   if (plan.otherKinds > 0) {
     notes.push(`(${plan.otherKinds} items of other kinds are not shown.)`)
   }
+  const kinds = selectedAssistantInsertionKinds(config)
+  if (config.messageTypes !== undefined) {
+    notes.push(
+      `Only the selected message types are targeted: ${selectedAssistantMessageTypes(config).join(", ")}. Native projections keep their listed canonical kind.`,
+    )
+  }
   if (kinds.length < INTERCEPT_ASSISTANT_KINDS.length) {
     notes.push(
-      `Change and insert only items of these kinds: ${kinds.join(", ")}.`,
+      kinds.length > 0 ?
+        `New insertions may only use these generic kinds: ${kinds.join(", ")}. Edits and deletions address the selected TARGET ITEMS.`
+      : "Edit or delete selected existing TARGET ITEMS only; no new insertions are permitted for the current selection.",
     )
   }
   return notes
@@ -657,6 +672,27 @@ function checkInsertKinds(
     if (op.op === "insert_after" && !kinds.includes(op.kind)) {
       throw new AssistantDiffError(
         `AI Assist may only insert ${kinds.join(", ")} items, not ${op.kind}`,
+      )
+    }
+  }
+}
+
+/** Enforce today's selections again when applying or reusing an older suggestion. */
+export function validateAssistantMessageTypeOperations(
+  items: ReadonlyArray<CanonicalItem>,
+  operations: ReadonlyArray<AssistantDiffOp>,
+  config: InterceptAssistantConfig,
+): void {
+  checkInsertKinds(operations, selectedAssistantInsertionKinds(config))
+  const byId = new Map(items.map((item) => [item.id, item]))
+  for (const operation of operations) {
+    const id =
+      operation.op === "insert_after" ? operation.afterId : operation.id
+    if (id === null) continue
+    const item = byId.get(id)
+    if (item && !isAssistantMessageTypeSelected(item, config)) {
+      throw new AssistantDiffError(
+        `AI Assist may not change unselected message type ${item.messageType ?? item.kind} (${id}).`,
       )
     }
   }
@@ -698,7 +734,7 @@ async function askModel(
     systemPrompt: config.systemPrompt,
     targets: plan.fresh,
     context: plan.context,
-    notes: planNotes(plan, config.messageKinds),
+    notes: planNotes(plan, config),
   })
   const reply = await invokeAssistantModel({
     model: runModel(options),
@@ -710,7 +746,7 @@ async function askModel(
   })
   try {
     const { summary, operations } = parseAssistantDiffResponse(reply.content)
-    checkInsertKinds(operations, config.messageKinds)
+    checkInsertKinds(operations, selectedAssistantInsertionKinds(config))
     validateDiffOps(item.canonical.items, operations, prompt.targets)
     return {
       model: reply.model,
@@ -764,9 +800,43 @@ function rememberAnswer(
   )
 }
 
-function preview(
+function validateResultingMessageTypes(
+  before: ReadonlyArray<CanonicalItem>,
+  after: ReadonlyArray<CanonicalItem>,
+  config: InterceptAssistantConfig,
+): void {
+  // Legacy kind controls allow the adapters' existing role normalization.
+  if (config.messageTypes === undefined) return
+  const beforeKeys = itemCacheKeys(before)
+  const afterKeys = itemCacheKeys(after)
+  const original = new Set(beforeKeys)
+  const resulting = new Set(afterKeys)
+  for (const [index, item] of before.entries()) {
+    if (
+      !isAssistantMessageTypeSelected(item, config)
+      && !resulting.has(beforeKeys[index])
+    ) {
+      throw new AssistantDiffError(
+        `The change would modify an unselected message type ${item.messageType ?? item.kind}.`,
+      )
+    }
+  }
+  for (const [index, item] of after.entries()) {
+    if (
+      !original.has(afterKeys[index])
+      && !isAssistantMessageTypeSelected(item, config)
+    ) {
+      throw new AssistantDiffError(
+        `The change would produce an unselected message type ${item.messageType ?? item.kind}.`,
+      )
+    }
+  }
+}
+
+export function previewAssistantChanges(
   item: InterceptPendingItem,
   operations: ReadonlyArray<AssistantDiffOp>,
+  config: InterceptAssistantConfig,
 ): { previewBody: string | null; previewCanonical: CanonicalView | null } {
   if (operations.length === 0) {
     return { previewBody: null, previewCanonical: null }
@@ -778,15 +848,18 @@ function preview(
     items: applyCanonicalDiffOps(item.canonical.items, operations),
     contentType: item.responseContentType,
   })
-  return {
-    previewBody,
-    previewCanonical: parseCanonicalView({
-      path: item.path,
-      phase: item.phase,
-      body: previewBody,
-      contentType: item.responseContentType,
-    }),
-  }
+  const previewCanonical = parseCanonicalView({
+    path: item.path,
+    phase: item.phase,
+    body: previewBody,
+    contentType: item.responseContentType,
+  })
+  validateResultingMessageTypes(
+    item.canonical.items,
+    previewCanonical.items,
+    config,
+  )
+  return { previewBody, previewCanonical }
 }
 
 /**
@@ -823,7 +896,12 @@ export async function runInterceptAssistant(
     validateDiffOps(item.canonical.items, operations)
   }
   // Remembered only once the whole suggestion is known to write back.
-  const written = preview(item, operations)
+  validateAssistantMessageTypeOperations(
+    item.canonical.items,
+    operations,
+    options.config,
+  )
+  const written = previewAssistantChanges(item, operations, options.config)
   if (answer && cache && scope) {
     rememberAnswer(cache, {
       scope,

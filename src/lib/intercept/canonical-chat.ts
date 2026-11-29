@@ -4,6 +4,15 @@ import { isRecord } from "~/lib/native-passthrough"
 import type { CanonicalItem, CanonicalView } from "./types"
 
 import {
+  accumulateChatToolCall,
+  type ChatToolCallAcc,
+  finalChatToolCalls,
+  isChatCustomCall,
+  parseChatCustomCall,
+  patchChatCustomCall,
+  validateChatCustomEntries,
+} from "./canonical-chat-tools"
+import {
   asArray,
   asString,
   CanonicalEditError,
@@ -48,10 +57,12 @@ function hasToolCalls(msg: unknown): boolean {
 }
 
 function parseChatToolCall(tc: unknown, id: string): CanonicalItem {
+  if (isRecord(tc) && isChatCustomCall(tc)) return parseChatCustomCall(tc, id)
   if (
     isRecord(tc)
     && isRecord(tc.function)
     && (tc.type === undefined || tc.type === "function")
+    && (tc.custom === undefined || tc.custom === null)
   ) {
     const name = asString(tc.function.name) ?? ""
     const args =
@@ -69,7 +80,7 @@ function parseChatToolCall(tc: unknown, id: string): CanonicalItem {
       toolArguments: args,
     }
   }
-  // Custom or unknown tool-call variants cannot be rebuilt as functions.
+  // Unknown tool-call variants cannot be rebuilt as functions.
   const custom = isRecord(tc) && isRecord(tc.custom) ? tc.custom : undefined
   const name = asString(custom?.name)
   return {
@@ -77,7 +88,7 @@ function parseChatToolCall(tc: unknown, id: string): CanonicalItem {
     kind: "tool_call",
     role: "assistant",
     label: `Tool Call: ${name ?? (isRecord(tc) ? asString(tc.type) : undefined) ?? "unknown"}`,
-    content: asString(custom?.input) ?? placeholderFor(tc),
+    content: placeholderFor(tc),
     toolName: name,
     toolCallId: isRecord(tc) ? asString(tc.id) : undefined,
     opaque: true,
@@ -147,6 +158,9 @@ function parseChatMessage(
   const toolMeta =
     role === "tool" ?
       {
+        ...(partsContainer ?
+          { messageType: "structured_tool_result" as const }
+        : {}),
         ...(toolName ? { toolName } : {}),
         ...(asString(msg.tool_call_id) ?
           { toolCallId: asString(msg.tool_call_id) }
@@ -158,6 +172,7 @@ function parseChatMessage(
       `Tool Result${toolName ? ` (${toolName})` : ""}${labelSuffix}`
     : `${capitalize(role)}${labelSuffix}`
   const toolCalls = asArray(msg.tool_calls)
+  const refusal = role === "assistant" ? asString(msg.refusal) : undefined
 
   if (partsContainer) {
     for (const [j, part] of (msg.content as Array<unknown>).entries()) {
@@ -187,7 +202,7 @@ function parseChatMessage(
     }
   } else if (
     (typeof msg.content === "string" && msg.content !== "")
-    || toolCalls.length === 0
+    || (toolCalls.length === 0 && !refusal)
   ) {
     add(
       {
@@ -202,8 +217,25 @@ function parseChatMessage(
     )
   }
 
+  if (refusal) {
+    add(
+      {
+        id: `${prefix}-refusal`,
+        kind: "assistant",
+        messageType: "refusal",
+        role: "assistant",
+        label: `Assistant (refusal)${labelSuffix}`,
+        content: refusal,
+      },
+      { t: "refusal" },
+    )
+  }
   for (const [j, tc] of toolCalls.entries()) {
-    add(parseChatToolCall(tc, `${prefix}-tc-${j}`), { t: "tc", j })
+    add(parseChatToolCall(tc, `${prefix}-tc-${j}`), {
+      t: "tc",
+      j,
+      ...(isChatCustomCall(tc) ? { custom: true as const } : {}),
+    })
   }
   return out
 }
@@ -285,6 +317,7 @@ function applyToolCalls(
     if (e.orig?.ref.t === "tc") {
       const tc = origCalls[e.orig.ref.j]
       if (!e.changed || !isRecord(tc)) return tc
+      if (isChatCustomCall(tc)) return patchChatCustomCall(tc, e)
       const fn = isRecord(tc.function) ? tc.function : {}
       return {
         ...tc,
@@ -342,10 +375,16 @@ function buildChatMessage(
   const thinking: Array<Entry> = []
   const calls: Array<Entry> = []
   const texts: Array<Entry> = []
+  const refusals: Array<Entry> = []
   for (const e of entries) {
-    if (e.item.kind === "thinking") thinking.push(e)
+    if (e.orig?.ref.t === "refusal") refusals.push(e)
+    else if (e.item.kind === "thinking") thinking.push(e)
     else if (e.item.kind === "tool_call") calls.push(e)
     else texts.push(e)
+  }
+  if (refs.has("refusal")) {
+    if (refusals.length === 0) Reflect.deleteProperty(msg, "refusal")
+    else if (refusals[0].changed) msg.refusal = refusals[0].item.content
   }
   applyReasoning(msg, thinking, refs.has("think"), defaultReasoningField)
   applyContent(msg, orig?.content, texts, refs.has("whole"), !orig)
@@ -367,9 +406,29 @@ const NO_REFS: ReadonlySet<NodeRef["t"]> = new Set()
 // ─── Requests ───────────────────────────────────────────────────────────────
 
 function parseRequestItems(body: JsonRecord): Array<ParsedItem> {
-  return asArray(body.messages).flatMap((msg, i) =>
-    parseChatMessage(msg, `msg-${i}`, `m${i}`, "user"),
-  )
+  const customCalls = new Set<string>()
+  return asArray(body.messages).flatMap((msg, i) => {
+    if (isRecord(msg)) {
+      for (const call of asArray(msg.tool_calls)) {
+        if (!isRecord(call) || typeof call.id !== "string") continue
+        if (isChatCustomCall(call)) customCalls.add(call.id)
+        else customCalls.delete(call.id)
+      }
+    }
+    return parseChatMessage(msg, `msg-${i}`, `m${i}`, "user").map((parsed) => {
+      if (
+        parsed.item.kind === "tool_result"
+        && parsed.item.toolCallId
+        && customCalls.has(parsed.item.toolCallId)
+      ) {
+        return {
+          ...parsed,
+          item: { ...parsed.item, messageType: "custom_tool_result" as const },
+        }
+      }
+      return parsed
+    })
+  })
 }
 
 export function parseChatRequestView(body: JsonRecord): CanonicalView {
@@ -389,6 +448,7 @@ export function patchChatRequest(
 ): JsonRecord | undefined {
   const messages = asArray(body.messages)
   const parsed = parseRequestItems(body)
+  validateChatCustomEntries(parsed, edited)
   const { entries, unchanged } = classifyEdits(parsed, edited)
   if (unchanged) return undefined
   const refs = refsByContainer(parsed)
@@ -465,6 +525,7 @@ export function patchChatResponse(
   edited: ReadonlyArray<CanonicalItem>,
 ): JsonRecord | undefined {
   const parsed = parseResponseItems(body)
+  validateChatCustomEntries(parsed, edited)
   const { entries, unchanged } = classifyEdits(parsed, edited)
   if (unchanged) return undefined
   const refs = refsByContainer(parsed)
@@ -537,13 +598,6 @@ export function patchChatResponse(
 
 // ─── Streams ────────────────────────────────────────────────────────────────
 
-interface ToolCallAcc {
-  id?: string
-  type?: string
-  name: string
-  arguments: string
-}
-
 interface ChoiceAcc {
   index: number
   role?: string
@@ -552,9 +606,19 @@ interface ChoiceAcc {
   reasoningField?: string
   reasoning?: string
   reasoningOpaque?: unknown
-  toolCalls: Map<number, ToolCallAcc>
+  toolCalls: Map<number, ChatToolCallAcc>
   finish?: string
+  readOnlyReason?: string
 }
+
+const SUPPORTED_DELTA_FIELDS = new Set([
+  "role",
+  "content",
+  "refusal",
+  "tool_calls",
+  "reasoning_opaque",
+  ...REASONING_FIELDS,
+])
 
 export interface ChatStream {
   /** The completion the stream describes, as a non-streaming object. */
@@ -571,6 +635,10 @@ export interface ChatStream {
 }
 
 function accumulateDelta(acc: ChoiceAcc, delta: JsonRecord): void {
+  if (Object.keys(delta).some((key) => !SUPPORTED_DELTA_FIELDS.has(key))) {
+    acc.readOnlyReason ??=
+      "The stream contains unsupported message fields that cannot be rebuilt faithfully."
+  }
   if (typeof delta.role === "string") acc.role = delta.role
   if (typeof delta.content === "string") {
     acc.content = (acc.content ?? "") + delta.content
@@ -594,17 +662,8 @@ function accumulateDelta(acc: ChoiceAcc, delta: JsonRecord): void {
       : delta.reasoning_opaque
   }
   for (const tc of asArray(delta.tool_calls)) {
-    if (!isRecord(tc)) continue
-    const index = typeof tc.index === "number" ? tc.index : 0
-    const call = acc.toolCalls.get(index) ?? { name: "", arguments: "" }
-    if (typeof tc.id === "string") call.id = tc.id
-    if (typeof tc.type === "string") call.type = tc.type
-    const fn = isRecord(tc.function) ? tc.function : {}
-    const name = asString(fn.name)
-    if (name && name !== call.name) call.name += name
-    const args = asString(fn.arguments)
-    if (args) call.arguments += args
-    acc.toolCalls.set(index, call)
+    const reason = accumulateChatToolCall(acc.toolCalls, tc)
+    acc.readOnlyReason ??= reason
   }
 }
 
@@ -620,15 +679,8 @@ function finalChoice(acc: ChoiceAcc): JsonRecord {
     message.reasoning_opaque = acc.reasoningOpaque
   }
   if (acc.refusal !== undefined) message.refusal = acc.refusal
-  if (acc.toolCalls.size > 0) {
-    message.tool_calls = [...acc.toolCalls.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .map(([, call]) => ({
-        ...(call.id ? { id: call.id } : {}),
-        type: call.type ?? "function",
-        function: { name: call.name, arguments: call.arguments },
-      }))
-  }
+  if (acc.toolCalls.size > 0)
+    message.tool_calls = finalChatToolCalls(acc.toolCalls)
   return { index: acc.index, message, finish_reason: acc.finish ?? null }
 }
 
@@ -712,6 +764,9 @@ export function parseChatStream(events: ReadonlyArray<SseEvent>): ChatStream {
     readOnlyReason ??=
       "The stream ended without a finish_reason (truncated); structured edits are disabled."
   }
+  readOnlyReason ??= [...accs.values()].find(
+    (acc) => acc.readOnlyReason,
+  )?.readOnlyReason
   return {
     final,
     chunkBase: base,

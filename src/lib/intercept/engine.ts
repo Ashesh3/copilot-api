@@ -23,14 +23,15 @@ import type {
 
 import {
   assistantRunScope,
+  previewAssistantChanges,
   resolveAssistantInstruction,
   runInterceptAssistant,
   validateDiffOps,
+  validateAssistantMessageTypeOperations,
 } from "./assistant"
 import { AssistantSessionCache, itemCacheKeys } from "./assistant-cache"
 import { isInterceptBypassed } from "./assistant-model"
 import {
-  applyCanonicalDiffOps,
   CanonicalEditError,
   extractModelFromBody,
   parseCanonicalView,
@@ -53,6 +54,10 @@ import {
   requestStreamFlag,
   summarizeItem,
 } from "./items"
+import {
+  isAssistantMessageTypeSelected,
+  selectedAssistantMessageTypes,
+} from "./message-types"
 import { DEFAULT_INTERCEPT_CONFIG } from "./types"
 import { interceptWaitCancelSignal, signalInterceptWait } from "./wait-signal"
 
@@ -217,13 +222,14 @@ function rememberAcceptedResponse(
     item: { ...after, phase: "request" },
   })
   if (!scope) return
-  const kinds = new Set<string>(memory.config.messageKinds)
   const unchanged = new Set(itemCacheKeys(before))
   memory.cache.rememberSettled(
     scope,
     after.canonical.items,
     (entry, key) =>
-      kinds.has(entry.kind) && !entry.opaque && !unchanged.has(key),
+      isAssistantMessageTypeSelected(entry, memory.config)
+      && !entry.opaque
+      && !unchanged.has(key),
   )
 }
 
@@ -291,6 +297,12 @@ export class InterceptEngine {
     const wasEnabled = this.config.enabled
     const assistantChanged =
       JSON.stringify(next.assistant) !== JSON.stringify(this.config.assistant)
+    const messageTypesChanged =
+      JSON.stringify([next.assistant.messageKinds, next.assistant.messageTypes])
+      !== JSON.stringify([
+        this.config.assistant.messageKinds,
+        this.config.assistant.messageTypes,
+      ])
     this.config = next
     this.emit({ type: "config", config: this.getConfig() })
 
@@ -298,6 +310,17 @@ export class InterceptEngine {
     // new cache, not a cleared one, so runs still in flight cannot refill it.
     if (assistantChanged || (wasEnabled && !next.enabled)) {
       this.replaceAssistantCache()
+    }
+    if (messageTypesChanged) {
+      for (const slot of this.pending.values()) {
+        slot.assistantRun?.abort.abort()
+        slot.assistantRun = undefined
+        slot.assistantMemory = undefined
+        slot.item.assistantSuggestion = undefined
+        slot.item.assistantError = undefined
+        slot.item.assistantStatus = "idle"
+        this.emit({ type: "updated", item: summarizeItem(slot.item) })
+      }
     }
 
     // Turning Intercept off releases everything it was holding or reading,
@@ -477,13 +500,21 @@ export class InterceptEngine {
     }
     const operations = selectedOperations ?? suggestion.operations
     if (operations.length === 0) return slot.item
+    validateAssistantMessageTypeOperations(
+      slot.item.canonical.items,
+      operations,
+      this.config.assistant,
+    )
     validateDiffOps(slot.item.canonical.items, operations)
     const before = slot.item.canonical.items
+    const preview = previewAssistantChanges(
+      slot.item,
+      operations,
+      this.config.assistant,
+    )
+    if (preview.previewBody === null) return slot.item
     const updated = this.editPendingItem(id, {
-      canonicalItems: applyCanonicalDiffOps(
-        slot.item.canonical.items,
-        operations,
-      ),
+      body: preview.previewBody,
       baseRevision: reviewed.revision,
     })
     if (updated && slot.assistantMemory) {
@@ -641,6 +672,8 @@ export class InterceptEngine {
   private assistantBlocker(item: InterceptPendingItem): string | undefined {
     const cfg = this.config.assistant
     if (!cfg.model.trim()) return "no assistant model is selected"
+    if (selectedAssistantMessageTypes(cfg).length === 0)
+      return "no message type is selected"
     if (!item.canonical.editable) {
       return (
         item.canonical.readOnlyReason

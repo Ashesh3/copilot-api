@@ -3,6 +3,26 @@ import { isRecord } from "~/lib/native-passthrough"
 
 import type { CanonicalItem, CanonicalView, InterceptPhase } from "./types"
 
+import { nativeWebSigned } from "./canonical-native-web-json"
+import {
+  parseResponsesBuiltinItems,
+  patchResponsesBuiltinNode,
+  validateResponsesBuiltinEntries,
+} from "./canonical-responses-builtins"
+import {
+  accumulateResponsesCustomInput,
+  emitResponsesBuiltinStreamItem,
+  emitResponsesCustomToolCall,
+  isResponsesBuiltinStreamEvent,
+  parseResponsesNativeTool,
+  patchResponsesNativeTool,
+  responsesMessagePart,
+  responsesNativeMessageType,
+  responsesOutputText as outputText,
+  responsesPartTextField as partTextField,
+  validateResponsesNativeTools,
+  validateResponsesBuiltinStreamEvents,
+} from "./canonical-responses-tools"
 import {
   asArray,
   asString,
@@ -24,20 +44,11 @@ import {
   TEXT_KINDS,
   validatedToolArguments,
 } from "./canonical-shared"
-
-const TEXT_PART_TYPES = new Set(["input_text", "output_text", "text"])
-
-/** Field holding a message part's editable text, if it has one. */
-function partTextField(part: unknown): "text" | "refusal" | undefined {
-  if (!isRecord(part)) return undefined
-  if (TEXT_PART_TYPES.has(String(part.type)) && typeof part.text === "string") {
-    return "text"
-  }
-  if (part.type === "refusal" && typeof part.refusal === "string") {
-    return "refusal"
-  }
-  return undefined
-}
+import {
+  parseWebSearchItems,
+  patchWebSearchNode,
+  validateWebSearchEntries,
+} from "./canonical-web-search"
 
 function summaryText(summary: unknown): string {
   return asArray(summary)
@@ -56,6 +67,8 @@ function contentSummary(content: unknown): string {
 }
 
 function parseNode(node: JsonRecord, id: string): CanonicalItem {
+  const native = parseResponsesNativeTool(node, id)
+  if (native) return native
   const type = asString(node.type)
   switch (type) {
     case "function_call": {
@@ -108,6 +121,7 @@ function parseNode(node: JsonRecord, id: string): CanonicalItem {
       return {
         id,
         kind: "tool_call",
+        messageType: "custom_tool_call",
         role: "assistant",
         label: `Custom Tool Call: ${name ?? "tool"}`,
         content: asString(node.input) ?? placeholderFor(node),
@@ -120,6 +134,7 @@ function parseNode(node: JsonRecord, id: string): CanonicalItem {
       return {
         id,
         kind: "tool_result",
+        messageType: "custom_tool_result",
         role: "tool",
         label: "Custom Tool Result",
         content: asString(node.output) ?? contentSummary(node.output),
@@ -128,9 +143,11 @@ function parseNode(node: JsonRecord, id: string): CanonicalItem {
       }
     }
     default: {
+      const messageType = responsesNativeMessageType(node)
       return {
         id,
         kind: "other",
+        ...(messageType ? { messageType } : {}),
         label: `Item: ${type ?? "unknown"}`,
         content: placeholderFor(node),
         opaque: true,
@@ -151,6 +168,26 @@ function parseItems(
   return list.flatMap((node, k): Array<ParsedItem> => {
     const container = `i${k}`
     const id = `${prefix}-${k}`
+    if (isRecord(node)) {
+      const native = parseResponsesBuiltinItems(node, id)
+      if (native)
+        return native.map((item) => ({
+          item,
+          container,
+          containerRole: "",
+          partsContainer: false,
+          ref: { t: "node" },
+        }))
+    }
+    if (isRecord(node) && node.type === "web_search_call") {
+      return parseWebSearchItems(node, id).map((item) => ({
+        item,
+        container,
+        containerRole: "",
+        partsContainer: false,
+        ref: { t: "node" },
+      }))
+    }
     if (!isRecord(node) || !isMessage(node)) {
       return [
         {
@@ -193,25 +230,8 @@ function parseItems(
       ]
     }
     return parts.map((part, j) => {
-      const field = partTextField(part)
       return {
-        item:
-          field ?
-            {
-              id: `${id}-p-${j}`,
-              kind,
-              role,
-              label: field === "refusal" ? `${label} (refusal)` : label,
-              content: String((part as JsonRecord)[field]),
-            }
-          : {
-              id: `${id}-p-${j}`,
-              kind,
-              role,
-              label,
-              content: placeholderFor(part),
-              opaque: true,
-            },
+        item: responsesMessagePart(part, `${id}-p-${j}`, { kind, role, label }),
         container,
         containerRole: role,
         partsContainer: true,
@@ -288,6 +308,8 @@ function newItem(entry: Entry, phase: InterceptPhase): JsonRecord {
 }
 
 function patchNode(node: JsonRecord, entry: Entry): JsonRecord {
+  const native = patchResponsesNativeTool(node, entry)
+  if (native) return native
   const { item } = entry
   switch (node.type) {
     case "function_call": {
@@ -334,6 +356,11 @@ function buildItem(
   const [first] = segment.entries
   if (!first.orig) return newItem(first, phase)
   if (!isRecord(orig)) return orig
+  if (orig.type === "web_search_call") {
+    return patchWebSearchNode(orig, segment.entries)
+  }
+  const builtin = patchResponsesBuiltinNode(orig, segment.entries)
+  if (builtin) return builtin
   if (first.orig.ref.t === "node") {
     return first.changed ? patchNode(orig, first) : orig
   }
@@ -366,8 +393,25 @@ function buildItem(
 function patchItems(
   list: ReadonlyArray<unknown>,
   entries: ReadonlyArray<Entry>,
-  phase: InterceptPhase,
+  options: { phase: InterceptPhase; originalIds: ReadonlySet<string> },
 ): Array<unknown> {
+  const { phase, originalIds } = options
+  validateResponsesBuiltinEntries(list, entries, {
+    prefix: phase === "request" ? "in" : "out",
+    originalIds,
+  })
+  validateResponsesNativeTools(
+    list,
+    entries.map((entry) => entry.item),
+    {
+      prefix: phase === "request" ? "in" : "out",
+      originalIds,
+    },
+  )
+  validateWebSearchEntries(list, entries, {
+    prefix: phase === "request" ? "in" : "out",
+    originalIds,
+  })
   const segments = groupSegments(entries, {
     roleForNew: (item) => item.kind,
     canJoin: (segment, item, inside) =>
@@ -432,7 +476,8 @@ export function patchResponsesRequest(
   body: JsonRecord,
   edited: ReadonlyArray<CanonicalItem>,
 ): JsonRecord | undefined {
-  const { entries, unchanged } = classifyEdits(parseRequestItems(body), edited)
+  const parsed = parseRequestItems(body)
+  const { entries, unchanged } = classifyEdits(parsed, edited)
   if (unchanged) return undefined
   const next: JsonRecord = { ...body }
 
@@ -445,7 +490,10 @@ export function patchResponsesRequest(
   const input = patchItems(
     inputList(body),
     entries.filter((e) => e !== instructions),
-    "request",
+    {
+      phase: "request",
+      originalIds: new Set(parsed.map((entry) => entry.item.id)),
+    },
   )
   const [only] = input
   if (
@@ -481,30 +529,18 @@ export function parseResponsesResponseView(
   }
 }
 
-/** The SDK's `output_text`: all assistant output_text parts, concatenated. */
-function outputText(output: ReadonlyArray<unknown>): string {
-  return output
-    .filter((node) => isRecord(node) && node.type === "message")
-    .flatMap((node) => asArray((node as JsonRecord).content))
-    .map((part) =>
-      isRecord(part) && part.type === "output_text" ?
-        (asString(part.text) ?? "")
-      : "",
-    )
-    .join("")
-}
-
 export function patchResponsesResponse(
   response: JsonRecord,
   edited: ReadonlyArray<CanonicalItem>,
 ): JsonRecord | undefined {
   const list = asArray(response.output)
-  const { entries, unchanged } = classifyEdits(
-    parseItems(list, "out", "assistant"),
-    edited,
-  )
+  const parsed = parseItems(list, "out", "assistant")
+  const { entries, unchanged } = classifyEdits(parsed, edited)
   if (unchanged) return undefined
-  const output = patchItems(list, entries, "response")
+  const output = patchItems(list, entries, {
+    phase: "response",
+    originalIds: new Set(parsed.map((entry) => entry.item.id)),
+  })
   const next: JsonRecord = { ...response, output }
   if ("output_text" in response) {
     const text = outputText(output)
@@ -542,6 +578,8 @@ export function parseResponsesStream(
   let terminal: { type: string; payload: JsonRecord } | undefined
   let firstSequence: number | undefined
   const doneItems = new Map<number, unknown>()
+  const customCalls = new Map<number, JsonRecord>()
+  const nativeEvents: Array<JsonRecord> = []
 
   for (const ev of events) {
     if (!ev.data || ev.data === "[DONE]") continue
@@ -554,12 +592,38 @@ export function parseResponsesStream(
     }
     if (!isRecord(payload)) continue
     const type = asString(payload.type) ?? ev.event ?? ""
+    if (isResponsesBuiltinStreamEvent(type))
+      nativeEvents.push({ ...payload, type })
     if (typeof payload.sequence_number === "number") {
       firstSequence ??= payload.sequence_number
     }
     if (type === "response.created") created = payload
     else if (type === "response.in_progress") inProgress = payload
     else if (
+      type === "response.output_item.added"
+      && typeof payload.output_index === "number"
+      && isRecord(payload.item)
+      && payload.item.type === "custom_tool_call"
+    ) {
+      if (
+        !Number.isSafeInteger(payload.output_index)
+        || payload.output_index < 0
+      )
+        readOnlyReason ??=
+          "The custom tool item has an invalid stream index; structured edits are disabled."
+      else customCalls.set(payload.output_index, { ...payload.item })
+    } else if (
+      type === "response.custom_tool_call_input.delta"
+      || type === "response.custom_tool_call_input.done"
+    ) {
+      readOnlyReason ??= accumulateResponsesCustomInput(customCalls, {
+        ...payload,
+        type,
+      })
+    } else if (type.startsWith("response.custom_tool_call_input.")) {
+      readOnlyReason ??=
+        "The custom tool input stream contains an unsupported event; structured edits are disabled."
+    } else if (
       type === "response.output_item.done"
       && typeof payload.output_index === "number"
     ) {
@@ -579,11 +643,13 @@ export function parseResponsesStream(
   }
   const createdResponse = isRecord(created?.response) ? created.response : {}
   const final: JsonRecord = { ...(terminalResponse ?? createdResponse) }
-  if (asArray(final.output).length === 0 && doneItems.size > 0) {
-    final.output = [...doneItems.entries()]
+  const completeItems = new Map([...customCalls, ...doneItems])
+  if (asArray(final.output).length === 0 && completeItems.size > 0) {
+    final.output = [...completeItems.entries()]
       .sort((a, b) => a[0] - b[0])
       .map(([, item]) => item)
   }
+  readOnlyReason ??= validateResponsesBuiltinStreamEvents(nativeEvents, final)
   return {
     final,
     created,
@@ -649,12 +715,27 @@ function emitItem(
         break
       }
       case "custom_tool_call": {
-        added({ ...item, ...inProgress, input: "" })
-        const input = asString(item.input) ?? ""
-        if (input)
-          emit("response.custom_tool_call_input.delta", { ...at, delta: input })
-        emit("response.custom_tool_call_input.done", { ...at, input })
-
+        emitResponsesCustomToolCall(emit, item, { at, added, inProgress })
+        break
+      }
+      case "mcp_call":
+      case "file_search_call": {
+        emitResponsesBuiltinStreamItem(emit, item, { at, added, inProgress })
+        break
+      }
+      case "web_search_call": {
+        if (nativeWebSigned(item)) {
+          added(item)
+          break
+        }
+        added({ ...item, ...inProgress })
+        emit("response.web_search_call.in_progress", at)
+        if (item.status === "searching" || item.status === "completed") {
+          emit("response.web_search_call.searching", at)
+        }
+        if (item.status === "completed") {
+          emit("response.web_search_call.completed", at)
+        }
         break
       }
       case "reasoning": {
@@ -706,9 +787,21 @@ export function emitResponsesStream(
         status: "in_progress",
         output: [],
       }
-  emit("response.created", { response: createdResponse })
+  const syncSnapshot = (snapshot: JsonRecord): JsonRecord => {
+    if (asArray(snapshot.output).length === 0) return snapshot
+    return {
+      ...snapshot,
+      output: final.output,
+      ...("output_text" in snapshot ?
+        { output_text: outputText(asArray(final.output)) }
+      : {}),
+    }
+  }
+  emit("response.created", { response: syncSnapshot(createdResponse) })
   if (isRecord(stream.inProgress?.response)) {
-    emit("response.in_progress", { response: stream.inProgress.response })
+    emit("response.in_progress", {
+      response: syncSnapshot(stream.inProgress.response),
+    })
   }
   for (const [index, item] of asArray(final.output).entries()) {
     emitItem(emit, item, index)

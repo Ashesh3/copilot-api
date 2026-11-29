@@ -895,14 +895,30 @@ nginx public-domain template has a location for it.
 
 AI Assist sends a selected model a system prompt, the operator's user message,
 and a structured view of the held item: message text, tool calls, and tool
-results, with images, documents, and signed or encrypted blocks named but not
-included. Any model the Chat Completions route can serve is available,
+results, with supported plaintext documents included and binary, signed,
+encrypted, or unknown blocks named but not included. Native web-search,
+file-search and MCP records expose their available call and result data while
+keeping the original wire types, IDs and replay state. Custom tool text uses
+an editable JSON `input` wrapper; it is written back as native text, not
+converted into a function call. Known native shell, patch and computer actions
+also retain their original wrappers. Native structured edits preserve JSON
+keys, array shape and value types; protected fields cannot be changed through
+those projections. Unrecognized native variants remain read-only rather than
+being rebuilt into a different tool type. Any model the Chat Completions route can serve is available,
 including Copilot models reached only through the Responses or Messages APIs.
 Its reasoning effort defaults to low for speed, is clamped to the nearest level
 the model supports, and is not sent to models without reasoning levels; "Model
 default" leaves it to the model, and a fallback rule's own effort still wins.
-Message types (system, developer, user, assistant, thinking, tool call, tool
-result) choose what the assistant sees and may change or insert. Within one
+Message types has independent selections for ordinary messages and functions,
+web search/fetch calls and results, custom tools, tool discovery, MCP, file
+search, computer/shell/patch calls, structured results, plaintext documents,
+and refusal text. Only selected types are sent to the assistant as targets or
+context, and Apply and Autopilot reject changes to an unselected type. An
+explicitly empty selection sends nothing. Legacy kind-only settings keep
+their earlier behavior until granular selections are saved. Native projections
+can be edited in place; new insertions require selecting the corresponding
+generic message kind. Changing type selections cancels in-flight reviews and
+invalidates ready suggestions. Within one
 Intercept session, results are remembered per message of each client
 conversation, direction and protocol: as a conversation grows, only messages
 the assistant has not handled are sent, earlier results are reused, and a
