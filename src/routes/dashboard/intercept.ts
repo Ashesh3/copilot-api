@@ -15,7 +15,11 @@ import { CanonicalEditError } from "~/lib/intercept/canonical"
 import { interceptConfigPatchSchema } from "~/lib/intercept/config-schema"
 import { saveInterceptSettings } from "~/lib/intercept/config-store"
 import { interceptEngine, StaleRevisionError } from "~/lib/intercept/engine"
-import { INTERCEPT_ASSISTANT_MESSAGE_TYPES } from "~/lib/intercept/types"
+import {
+  INTERCEPT_ASSISTANT_MESSAGE_TYPES,
+  type InterceptItemDetail,
+  type InterceptPendingItem,
+} from "~/lib/intercept/types"
 
 const canonicalItemSchema = z.object({
   id: z.string(),
@@ -131,6 +135,14 @@ function notHeld(c: Context) {
   return c.json({ error: "Pending intercept item not found" }, 404)
 }
 
+/** The item without the payloads the dashboard loads only on demand. */
+function itemDetail(item: InterceptPendingItem): InterceptItemDetail {
+  const { originalBody: _original, requestContext, ...detail } = item
+  if (!requestContext) return detail
+  const { body: _body, canonical: _canonical, ...request } = requestContext
+  return { ...detail, requestContext: request }
+}
+
 export function handleGetInterceptState(c: Context) {
   return c.json({
     ...interceptEngine.getSnapshot(),
@@ -165,7 +177,16 @@ export async function handleUpdateInterceptConfig(c: Context) {
 export function handleGetInterceptItem(c: Context) {
   const item = interceptEngine.getItem(c.req.param("id") ?? "")
   if (!item) return c.json({ error: "Intercept item not found" }, 404)
-  return c.json(item)
+  return c.json(itemDetail(item))
+}
+
+/** The structured view of the request that produced a response. */
+export function handleGetInterceptItemRequest(c: Context) {
+  const context = interceptEngine.getItem(
+    c.req.param("id") ?? "",
+  )?.requestContext
+  if (!context) return c.json({ error: "Request context not found" }, 404)
+  return c.json({ canonical: context.canonical })
 }
 
 export async function handleEditInterceptItem(c: Context) {
@@ -176,7 +197,22 @@ export async function handleEditInterceptItem(c: Context) {
       c.req.param("id") ?? "",
       body.value ?? {},
     )
-    return updated ? c.json(updated) : notHeld(c)
+    return updated ? c.json(itemDetail(updated)) : notHeld(c)
+  } catch (error) {
+    return editFailure(c, error)
+  }
+}
+
+/** Restores the body the item was held with. */
+export function handleRevertInterceptItem(c: Context) {
+  const id = c.req.param("id") ?? ""
+  const item = interceptEngine.getItem(id)
+  if (item?.status !== "pending") return notHeld(c)
+  try {
+    const updated = interceptEngine.editPendingItem(id, {
+      body: item.originalBody,
+    })
+    return updated ? c.json(itemDetail(updated)) : notHeld(c)
   } catch (error) {
     return editFailure(c, error)
   }
@@ -227,7 +263,7 @@ export async function handleTriggerInterceptAssistant(c: Context) {
     c.req.param("id") ?? "",
     body.value,
   )
-  return updated ? c.json(updated) : notHeld(c)
+  return updated ? c.json(itemDetail(updated)) : notHeld(c)
 }
 
 export async function handleApplyInterceptAssistant(c: Context) {
@@ -245,7 +281,7 @@ export async function handleApplyInterceptAssistant(c: Context) {
       { suggestionId, revision },
       operations,
     )
-    return updated ? c.json(updated) : notHeld(c)
+    return updated ? c.json(itemDetail(updated)) : notHeld(c)
   } catch (error) {
     return editFailure(c, error)
   }
@@ -255,5 +291,5 @@ export function handleRejectInterceptAssistant(c: Context) {
   const updated = interceptEngine.rejectAssistantSuggestion(
     c.req.param("id") ?? "",
   )
-  return updated ? c.json(updated) : notHeld(c)
+  return updated ? c.json(itemDetail(updated)) : notHeld(c)
 }
