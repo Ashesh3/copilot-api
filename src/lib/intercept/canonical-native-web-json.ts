@@ -144,6 +144,22 @@ function rejectStructure(): never {
   )
 }
 
+/**
+ * True when every element of `items` is a JSON primitive (string, number,
+ * boolean, null) and none is a protected placeholder. Such arrays (e.g.
+ * `queries: string[]` in a web_search action) carry no protected structure
+ * and may have items added or removed.
+ */
+function isPlainPrimitiveArray(items: ReadonlyArray<unknown>): boolean {
+  return items.every(
+    (item) =>
+      item === null
+      || typeof item === "number"
+      || typeof item === "boolean"
+      || (typeof item === "string" && !item.startsWith(PROTECTED_PREFIX)),
+  )
+}
+
 /** Restore protected values only at their original paths and with exact markers. */
 export function restoreNativeWebJson(
   original: unknown,
@@ -156,6 +172,20 @@ export function restoreNativeWebJson(
   } catch {
     throw new CanonicalEditError(
       "Native web result or input is not valid JSON.",
+    )
+  }
+  const restoreArray = (
+    before: ReadonlyArray<unknown>,
+    after: unknown,
+    path: JsonPath,
+  ): unknown => {
+    if (!Array.isArray(after)) rejectStructure()
+    if (isPlainPrimitiveArray(before) && isPlainPrimitiveArray(after)) {
+      return after
+    }
+    if (after.length !== before.length) rejectStructure()
+    return before.map((child, index) =>
+      restore(child, after[index], [...path, index]),
     )
   }
   const restore = (
@@ -171,13 +201,7 @@ export function restoreNativeWebJson(
       }
       return before
     }
-    if (Array.isArray(before)) {
-      if (!Array.isArray(after) || after.length !== before.length)
-        rejectStructure()
-      return before.map((child, index) =>
-        restore(child, after[index], [...path, index]),
-      )
-    }
+    if (Array.isArray(before)) return restoreArray(before, after, path)
     if (isRecord(before)) {
       if (
         !isRecord(after)

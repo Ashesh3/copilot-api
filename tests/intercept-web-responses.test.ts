@@ -715,4 +715,55 @@ describe("editable Responses hosted web records", () => {
     for (const frame of signedSnapshots) expect(frame.item).toEqual(signed)
     expect(changed).toContain("new answer")
   })
+
+  test("web_search action allows adding or removing entries in plaintext queries array while preserving structure", () => {
+    const withQueries = {
+      id: "ws_q",
+      type: "web_search_call",
+      call_id: "call_q",
+      status: "completed",
+      action: {
+        type: "search",
+        query: "old query",
+        queries: ["old query"],
+      },
+    }
+    const body = JSON.stringify({ model: "m", output: [withQueries] })
+    const view = parse(body, "response")
+    const updated = firstNode(
+      patch(body, view, [
+        {
+          op: "replace",
+          id: "out-0",
+          toolName: "web_search",
+          toolArguments: JSON.stringify({
+            type: "search",
+            query: "new query 1",
+            queries: ["new query 1", "new query 2"],
+          }),
+        },
+      ]),
+      "output",
+    )
+    expect(updated.action).toEqual({
+      type: "search",
+      query: "new query 1",
+      queries: ["new query 1", "new query 2"],
+    })
+    // Inventing a new object key or changing type still fails.
+    expect(() =>
+      patch(body, view, [
+        {
+          op: "replace",
+          id: "out-0",
+          toolName: "web_search",
+          toolArguments: JSON.stringify({
+            type: "open_page",
+            query: "new query 1",
+            queries: ["new query 1"],
+          }),
+        },
+      ]),
+    ).toThrow(CanonicalEditError)
+  })
 })

@@ -22,6 +22,7 @@ export const ASSISTANT_RESPONSE_CONTRACT = [
   "- Prefer edit over replace: return only the changed text, never repeat text you keep.",
   "- Address only ids listed under TARGET ITEMS; REQUEST CONTEXT is read-only background.",
   "- Items marked read-only can only be deleted. Items marked truncated can be edited or deleted, not replaced.",
+  "- For native web tool calls/results (e.g. web_search, web_fetch), preserve the existing JSON object keys and any `type` field; edit existing plaintext values (such as `query` and `queries`) instead of adding, removing, or renaming object keys.",
   "- An id may be replaced or deleted once, and never edited in the same reply; do not insert after a deleted item.",
   '- An optional "reason" may follow any operation; omit it unless it adds information.',
   "- If nothing needs to change, return an empty operations array.",
