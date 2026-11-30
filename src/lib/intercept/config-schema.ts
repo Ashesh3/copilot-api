@@ -48,6 +48,26 @@ const filterConditionSchema = z
         path: ["value"],
       })
   })
+const assistantPresetSchema = z.object({
+  id: z.string().trim().max(128).optional().default(""),
+  name: z.string().trim().min(1, "Preset name is required").max(120),
+  model: z.string().max(256),
+  reasoningEffort: z.enum(INTERCEPT_ASSISTANT_EFFORTS),
+  systemPrompt: z.string().max(16000),
+  instructionMode: z.enum(["shared", "separate"]),
+  sharedInstruction: z.string().max(16000),
+  requestInstruction: z.string().max(16000),
+  responseInstruction: z.string().max(16000),
+})
+
+const presetRuleSchema = z.object({
+  id: z.string().trim().max(128).optional().default(""),
+  name: z.string().trim().max(120).optional().default(""),
+  enabled: z.boolean().optional().default(true),
+  matchMode: z.enum(["all", "any"]).optional().default("all"),
+  conditions: z.array(filterConditionSchema).max(50),
+  presetId: z.string().trim().min(1, "Select a preset for each rule").max(128),
+})
 
 /**
  * Intercept settings, every field optional: a dashboard update, or the
@@ -91,6 +111,9 @@ export const interceptConfigPatchSchema = z.object({
       },
     )
     .optional(),
+  assistantPresets: z.array(assistantPresetSchema).max(100).optional(),
+  activeAssistantPresetId: z.string().trim().max(128).nullable().optional(),
+  presetRules: z.array(presetRuleSchema).max(100).optional(),
 })
 
 export type InterceptConfigPatch = z.infer<typeof interceptConfigPatchSchema>

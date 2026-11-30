@@ -7,7 +7,7 @@ import { peekStorageRuntime } from "~/lib/storage/runtime"
 import { onSnapshotPublished } from "~/lib/storage/snapshot"
 
 import type { InterceptEngine } from "./engine"
-import type { InterceptConfig, InterceptFilterCondition } from "./types"
+import type { InterceptConfig } from "./types"
 
 import {
   interceptConfigPatchSchema,
@@ -41,22 +41,23 @@ const DEFAULT_SETTINGS = settingsOf(
  * an unused `rule-<n>`: the same one on every read, so the dashboard keeps
  * addressing the right rule.
  */
-function withRuleIds(
-  conditions: ReadonlyArray<InterceptFilterCondition>,
-): Array<InterceptFilterCondition> {
-  const taken = new Set(conditions.map((condition) => condition.id))
+function withStableIds<T extends { id: string }>(
+  items: ReadonlyArray<T>,
+  prefix: string,
+): Array<T> {
+  const taken = new Set(items.map((item) => item.id))
   const seen = new Set<string>()
   let next = 1
-  return conditions.map((condition) => {
-    if (condition.id && !seen.has(condition.id)) {
-      seen.add(condition.id)
-      return condition
+  return items.map((item) => {
+    if (item.id && !seen.has(item.id)) {
+      seen.add(item.id)
+      return item
     }
-    while (taken.has(`rule-${next}`)) next += 1
-    const id = `rule-${next}`
+    while (taken.has(`${prefix}-${next}`)) next += 1
+    const id = `${prefix}-${next}`
     taken.add(id)
     seen.add(id)
-    return { ...condition, id }
+    return { ...item, id }
   })
 }
 
@@ -71,12 +72,30 @@ export function storedInterceptSettings(value: unknown): InterceptSettings {
     consola.warn("[Intercept] Saved settings are invalid; using the defaults")
     return DEFAULT_SETTINGS
   }
-  const { filters, ...rest } = parsed.data
+  const { filters, assistantPresets, presetRules, ...rest } = parsed.data
   return settingsOf(
     mergeInterceptConfig(DEFAULT_INTERCEPT_CONFIG, {
       ...rest,
       ...(filters ?
-        { filters: { ...filters, conditions: withRuleIds(filters.conditions) } }
+        {
+          filters: {
+            ...filters,
+            conditions: withStableIds(filters.conditions, "rule"),
+          },
+        }
+      : {}),
+      ...(assistantPresets ?
+        { assistantPresets: withStableIds(assistantPresets, "preset") }
+      : {}),
+      ...(presetRules ?
+        {
+          presetRules: withStableIds(presetRules, "preset-rule").map(
+            (rule) => ({
+              ...rule,
+              conditions: withStableIds(rule.conditions, "rule"),
+            }),
+          ),
+        }
       : {}),
     }),
   )

@@ -38,6 +38,8 @@ import {
   serializeCanonicalItemsToBody,
 } from "./canonical"
 import {
+  type InterceptMatchContext,
+  resolveAssistantForItem,
   responseMatchConfirmed,
   responseMayMatch,
   shouldIntercept,
@@ -45,6 +47,7 @@ import {
 import { readResponseCopy } from "./held-body"
 import { InterceptHistory } from "./history"
 import {
+  applyPresetToAssistant,
   buildItem,
   cloneConfig,
   type DropStatus,
@@ -286,7 +289,18 @@ export class InterceptEngine {
 
     const wasEnabled = this.config.enabled
     const assistantChanged =
-      JSON.stringify(next.assistant) !== JSON.stringify(this.config.assistant)
+      JSON.stringify([
+        next.assistant,
+        next.assistantPresets,
+        next.activeAssistantPresetId,
+        next.presetRules,
+      ])
+      !== JSON.stringify([
+        this.config.assistant,
+        this.config.assistantPresets,
+        this.config.activeAssistantPresetId,
+        this.config.presetRules,
+      ])
     const messageTypesChanged =
       JSON.stringify([next.assistant.messageKinds, next.assistant.messageTypes])
       !== JSON.stringify([
@@ -523,26 +537,67 @@ export class InterceptEngine {
     return slot.item
   }
 
+  private matchContextFor(item: InterceptPendingItem): InterceptMatchContext {
+    return {
+      phase: item.phase,
+      path: item.path,
+      upstream: item.upstream,
+      providerId: item.providerId,
+      model: item.model,
+      sessionId: item.sessionId,
+      headers: item.headers,
+      requestBody:
+        item.phase === "request" ?
+          item.currentBody
+        : (item.requestContext?.body ?? ""),
+      ...(item.phase === "response" ? { responseBody: item.currentBody } : {}),
+    }
+  }
+
+  private resolveItemAssistant(
+    item: InterceptPendingItem,
+    presetIdOverride?: string,
+  ) {
+    if (presetIdOverride) {
+      const preset = (this.config.assistantPresets ?? []).find(
+        (entry) => entry.id === presetIdOverride,
+      )
+      if (preset) {
+        return {
+          assistant: applyPresetToAssistant(this.config.assistant, preset),
+          preset,
+        }
+      }
+    }
+    return resolveAssistantForItem(this.config, this.matchContextFor(item))
+  }
+
   async triggerAssistant(
     id: string,
-    options?: { instruction?: string; model?: string; fresh?: boolean },
+    options?: {
+      instruction?: string
+      model?: string
+      fresh?: boolean
+      presetId?: string
+    },
   ): Promise<InterceptPendingItem | undefined> {
     const slot = this.pending.get(id)
     if (!slot) return undefined
     const { item } = slot
+    const resolved = this.resolveItemAssistant(item, options?.presetId)
 
     slot.assistantRun?.abort.abort()
     const run: AssistantRun = {
       abort: new AbortController(),
       revision: item.revision,
-      memory: { cache: this.assistantCache, config: this.config.assistant },
+      memory: { cache: this.assistantCache, config: resolved.assistant },
     }
     slot.assistantRun = run
     item.assistantStatus = "running"
     item.assistantError = undefined
     item.assistantRunId = randomUUID()
+    item.assistantPresetName = resolved.preset?.name
     this.emit({ type: "updated", item: summarizeItem(item) })
-
     const request = {
       item: { ...item },
       config: run.memory.config,
@@ -659,8 +714,10 @@ export class InterceptEngine {
   }
 
   /** Why AI Assist cannot run on `item` with the current settings, if it cannot. */
-  private assistantBlocker(item: InterceptPendingItem): string | undefined {
-    const cfg = this.config.assistant
+  private assistantBlocker(
+    item: InterceptPendingItem,
+    cfg: InterceptAssistantConfig,
+  ): string | undefined {
     if (!cfg.model.trim()) return "no assistant model is selected"
     if (selectedAssistantMessageTypes(cfg).length === 0)
       return "no message type is selected"
@@ -680,7 +737,9 @@ export class InterceptEngine {
     const cfg = this.config.assistant
     if (!cfg.enabled) return
     if (!cfg.autoRun && !slot.autopilotEligible) return
-    const blocker = this.assistantBlocker(slot.item)
+    const resolved = this.resolveItemAssistant(slot.item)
+    slot.item.assistantPresetName = resolved.preset?.name
+    const blocker = this.assistantBlocker(slot.item, resolved.assistant)
     if (blocker) {
       this.reportAssistantProblem(slot, `AI Assist did not run: ${blocker}`)
       return

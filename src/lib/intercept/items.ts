@@ -6,11 +6,14 @@ import { getRequestId } from "~/lib/request-session"
 import type {
   CanonicalView,
   InterceptAssistantConfig,
+  InterceptAssistantPreset,
   InterceptConfig,
+  InterceptFilterCondition,
   InterceptFilterConfig,
   InterceptItemSummary,
   InterceptPendingItem,
   InterceptPhase,
+  InterceptPresetRule,
 } from "./types"
 
 import { redactHeaders } from "./held-body"
@@ -36,6 +39,28 @@ export function cloneConfig(config: InterceptConfig): InterceptConfig {
         { messageTypes: [...config.assistant.messageTypes] }
       : {}),
     },
+    assistantPresets: (config.assistantPresets ?? []).map((preset) => ({
+      ...preset,
+    })),
+    activeAssistantPresetId: config.activeAssistantPresetId ?? null,
+    presetRules: (config.presetRules ?? []).map((rule) => ({
+      ...rule,
+      conditions: rule.conditions.map((c) => ({ ...c })),
+    })),
+  }
+}
+
+function normalizeCondition(
+  c: InterceptFilterCondition,
+): InterceptFilterCondition {
+  return {
+    id: c.id || randomUUID(),
+    enabled: c.enabled,
+    field: c.field,
+    ...(c.headerName ? { headerName: c.headerName } : {}),
+    operator: c.operator,
+    value: c.value,
+    caseSensitive: Boolean(c.caseSensitive),
   }
 }
 
@@ -45,16 +70,38 @@ export function normalizeFilters(
   return {
     enabled: filters.enabled,
     matchMode: filters.matchMode === "any" ? "any" : "all",
-    conditions: filters.conditions.map((c) => ({
-      id: c.id || randomUUID(),
-      enabled: c.enabled,
-      field: c.field,
-      ...(c.headerName ? { headerName: c.headerName } : {}),
-      operator: c.operator,
-      value: c.value,
-      caseSensitive: Boolean(c.caseSensitive),
-    })),
+    conditions: filters.conditions.map((c) => normalizeCondition(c)),
   }
+}
+
+export function normalizeAssistantPresets(
+  presets: ReadonlyArray<InterceptAssistantPreset>,
+): Array<InterceptAssistantPreset> {
+  return presets.map((preset) => ({
+    id: preset.id.trim() || randomUUID(),
+    name: preset.name.trim(),
+    model: preset.model.trim(),
+    reasoningEffort: preset.reasoningEffort,
+    systemPrompt: preset.systemPrompt,
+    instructionMode:
+      preset.instructionMode === "separate" ? "separate" : "shared",
+    sharedInstruction: preset.sharedInstruction,
+    requestInstruction: preset.requestInstruction,
+    responseInstruction: preset.responseInstruction,
+  }))
+}
+
+export function normalizePresetRules(
+  rules: ReadonlyArray<InterceptPresetRule>,
+): Array<InterceptPresetRule> {
+  return rules.map((rule) => ({
+    id: rule.id.trim() || randomUUID(),
+    name: rule.name.trim(),
+    enabled: rule.enabled,
+    matchMode: rule.matchMode === "any" ? "any" : "all",
+    conditions: rule.conditions.map((c) => normalizeCondition(c)),
+    presetId: rule.presetId.trim(),
+  }))
 }
 
 export function normalizeAssistant(
@@ -86,11 +133,43 @@ export function normalizeAssistant(
   }
 }
 
+/** Overlay a preset's model/effort/prompts onto `assistant`, keeping toggles & message types. */
+export function applyPresetToAssistant(
+  assistant: InterceptAssistantConfig,
+  preset: InterceptAssistantPreset,
+): InterceptAssistantConfig {
+  return {
+    ...assistant,
+    model: preset.model,
+    reasoningEffort: preset.reasoningEffort,
+    systemPrompt: preset.systemPrompt,
+    instructionMode: preset.instructionMode,
+    sharedInstruction: preset.sharedInstruction,
+    requestInstruction: preset.requestInstruction,
+    responseInstruction: preset.responseInstruction,
+  }
+}
+
 /** `current` with the fields `patch` sets, normalized as the engine runs them. */
 export function mergeInterceptConfig(
   current: InterceptConfig,
   patch: Partial<InterceptConfig>,
 ): InterceptConfig {
+  const presets =
+    patch.assistantPresets !== undefined ?
+      normalizeAssistantPresets(patch.assistantPresets)
+    : (current.assistantPresets ?? [])
+  const presetIds = new Set(presets.map((preset) => preset.id))
+  const rawActiveId =
+    patch.activeAssistantPresetId !== undefined ?
+      patch.activeAssistantPresetId
+    : (current.activeAssistantPresetId ?? null)
+  const activeAssistantPresetId =
+    rawActiveId && presetIds.has(rawActiveId) ? rawActiveId : null
+  const presetRules =
+    patch.presetRules !== undefined ?
+      normalizePresetRules(patch.presetRules)
+    : (current.presetRules ?? [])
   return cloneConfig({
     ...current,
     ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
@@ -109,6 +188,9 @@ export function mergeInterceptConfig(
     filters: patch.filters ? normalizeFilters(patch.filters) : current.filters,
     assistant:
       patch.assistant ? normalizeAssistant(patch.assistant) : current.assistant,
+    assistantPresets: presets,
+    activeAssistantPresetId,
+    presetRules,
   })
 }
 
@@ -145,6 +227,9 @@ export function summarizeItem(
     assistantOpCount: item.assistantSuggestion?.operations.length ?? 0,
     ...(item.assistantError ? { assistantError: item.assistantError } : {}),
     ...(item.assistantRunId ? { assistantRunId: item.assistantRunId } : {}),
+    ...(item.assistantPresetName ?
+      { assistantPresetName: item.assistantPresetName }
+    : {}),
     autopilot: item.autopilot === true,
   }
 }

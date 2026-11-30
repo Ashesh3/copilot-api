@@ -597,6 +597,11 @@ export function InterceptDetail({
                 session <code>{item.sessionId}</code>
               </span>
             : null}
+            {item.assistantPresetName ?
+              <span>
+                preset <code>{item.assistantPresetName}</code>
+              </span>
+            : null}
           </div>
         </div>
 
