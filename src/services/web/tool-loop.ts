@@ -1,3 +1,4 @@
+import { withSentBodies } from "~/lib/intercept/upstream"
 import { captureRequestUsageObserver } from "~/lib/request-usage"
 
 import type {
@@ -18,7 +19,8 @@ import {
   modelAllowsHostedWebSearch,
   modelAllowsWebTools,
 } from "./model-capabilities"
-import { prepareManagedWebTools, webToolError } from "./tool-context"
+import { completeReplayedBufferedRequest } from "./replayed-search-stream"
+import { isRecord, prepareManagedWebTools, webToolError } from "./tool-context"
 import { executeManagedWebCall } from "./tool-executor"
 import {
   checkWebContinuationLimit,
@@ -34,6 +36,7 @@ import {
 } from "./tool-output"
 import { streamManagedWebRequest } from "./tool-stream"
 import { ManagedWebUsage } from "./tool-usage"
+import { refuseUnreplayableResults } from "./web-search-replay"
 
 export interface WebEvent {
   event?: string
@@ -55,6 +58,13 @@ export interface ManagedWebRequest {
   signal?: AbortSignal
   disabled?: boolean
   nativeResponses?: boolean
+  /**
+   * Intercept may hold this traffic, so hosted search runs in the gateway, as
+   * its own rounds, instead of inside one upstream call Intercept cannot
+   * see. Native Responses clients keep each answer as a replayable
+   * `web_search_call`.
+   */
+  gatewaySearch?: boolean
   accountId?: number
   /**
    * Receives every buffered round the loop answers privately, in order. The
@@ -81,22 +91,56 @@ export const isWebStream = (
 export interface ManagedWebDispatch {
   send: (payload: Record<string, unknown>) => Promise<WebResponse>
   processedPayload: () => Record<string, unknown>
+  /** The body the last send put on the wire, as Intercept approved it. */
+  sentBody: () => string | undefined
+}
+
+function parsedRecord(text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text)
+    return isRecord(value) ? value : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** Retain the successful transport body, including compatibility recovery. */
 function createManagedDispatch(
   options: ManagedWebRequest,
-  managed: ReadonlyMap<string, ManagedWebTool>,
+  prepared: PreparedManagedWebTools,
 ): ManagedWebDispatch {
+  const { managed } = prepared
   let processedPayload = options.payload
+  let sentBody: string | undefined
   return {
     async send(payload) {
       processedPayload = payload
-      return await options.send(payload, managed, (body) => {
-        processedPayload = structuredClone(body)
-      })
+      const wire: { body?: string; edited?: boolean } = {}
+      const response = await withSentBodies(
+        (body, edited) => {
+          if (edited && prepared.replayable)
+            refuseUnreplayableResults(body, managed)
+          wire.body = body
+          wire.edited = edited
+        },
+        async () =>
+          await options.send(payload, managed, (body) => {
+            processedPayload = structuredClone(body)
+          }),
+      )
+      sentBody = wire.body
+      // Later rounds continue from an edit the operator approved for this
+      // send, so the next round does not undo it, even if Intercept is
+      // turned off meanwhile.
+      const sent =
+        wire.edited && wire.body !== undefined ?
+          parsedRecord(wire.body)
+        : undefined
+      if (sent) processedPayload = sent
+      return response
     },
     processedPayload: () => processedPayload,
+    sentBody: () => sentBody,
   }
 }
 
@@ -110,11 +154,13 @@ export async function completeWebCalls(
   const owned = calls.filter(
     (call) => !call.clientOwned && prepared.managed.has(call.name),
   )
-  assertNoClientWebCalls(
-    response,
-    options.protocol,
-    new Set(owned.map((call) => call.id)),
-  )
+  // Only replayed searches survive a client-tool handoff in the client's history.
+  if (!prepared.replayable)
+    assertNoClientWebCalls(
+      response,
+      options.protocol,
+      new Set(owned.map((call) => call.id)),
+    )
   const completed: Array<CompletedWebCall> = []
   for (const call of owned) {
     options.signal?.throwIfAborted()
@@ -170,10 +216,11 @@ export async function runManagedWebRequest(
       options.disabled
       || !modelAllowsWebTools(options.payload.model, options.accountId),
     hostedDefault: shouldUseHostedDefault(options),
+    gatewaySearch: options.gatewaySearch,
   })
   if (prepared.managed.size === 0)
     return await options.send(prepared.payload, prepared.managed, () => {})
-  const dispatch = createManagedDispatch(options, prepared.managed)
+  const dispatch = createManagedDispatch(options, prepared)
   const observedUsage = new ManagedWebUsage(
     options.protocol,
     captureRequestUsageObserver(),
@@ -187,6 +234,12 @@ export async function runManagedWebRequest(
     })
   if (usesDroidCarriers(prepared))
     return await completeDroidBufferedRequest(options, prepared, {
+      first: response,
+      dispatch,
+      observedUsage,
+    })
+  if (prepared.replayable)
+    return await completeReplayedBufferedRequest(options, prepared, {
       first: response,
       dispatch,
       observedUsage,

@@ -10,7 +10,7 @@ import {
   serializeCanonicalItemsToBody,
 } from "~/lib/intercept/canonical"
 import { adaptResponsesToMessagesCandidate } from "~/routes/responses/messages-bridge"
-import { readManagedWebSearchReplay } from "~/routes/responses/messages-web-search"
+import { readManagedWebSearchReplay } from "~/services/web/web-search-replay"
 
 type Json = Record<string, unknown>
 

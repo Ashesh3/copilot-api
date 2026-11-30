@@ -3,11 +3,16 @@ import { events } from "fetch-event-stream"
 
 import type { RoutedAccountPin } from "~/lib/account-router"
 import type { RetryBudget } from "~/services/copilot/transport-retry"
+import type { WebEvent } from "~/services/web/tool-loop"
 
 import { getSelectedRoutedAccountId, routedFetch } from "~/lib/account-router"
 import { getReasoningEffortForModel } from "~/lib/config"
 import { HTTPError } from "~/lib/error"
-import { interceptLogicalSend } from "~/lib/intercept/upstream"
+import {
+  interceptLogicalSend,
+  interceptMayHold,
+  withInterceptMatchSubject,
+} from "~/lib/intercept/upstream"
 import {
   getModelReasoningConfig,
   usesImplicitReasoningDefault,
@@ -578,25 +583,41 @@ export const createResponses = async (
     routedAccountPin: options.routedAccountPin ?? {},
   }
   const operation: ResponsesOperationState = {}
-  return (await runManagedWebRequest({
-    protocol: "responses",
-    nativeResponses: options.nativeResponses,
-    payload,
-    disabled: options.compaction || isResponsesCompactionRequest(payload),
-    accountId: pinnedOptions.routedAccountPin.accountId,
-    signal: options.signal,
-    send: async (body, _managed, reportProcessedPayload) => {
-      const result = await createResponsesCore(
-        body as ResponsesPayload,
-        pinnedOptions,
-        operation,
-      )
-      reportProcessedPayload(result.processedPayload)
-      return result.response as
-        | Record<string, unknown>
-        | AsyncIterable<import("~/services/web/tool-loop").WebEvent>
-    },
-  })) as CreateResponsesReturn
+  // Copilot runs hosted search inside one upstream call, out of Intercept's
+  // reach; while Intercept may hold this traffic, the gateway runs each
+  // search as its own round.
+  const gatewaySearch = interceptMayHold("/responses", payload)
+  const run = async () =>
+    await runManagedWebRequest({
+      protocol: "responses",
+      nativeResponses: options.nativeResponses,
+      gatewaySearch,
+      payload,
+      disabled: options.compaction || isResponsesCompactionRequest(payload),
+      accountId: pinnedOptions.routedAccountPin.accountId,
+      signal: options.signal,
+      send: async (body, _managed, reportProcessedPayload) => {
+        const result = await createResponsesCore(
+          body as ResponsesPayload,
+          pinnedOptions,
+          operation,
+        )
+        reportProcessedPayload(result.processedPayload)
+        return result.response as
+          | Record<string, unknown>
+          | AsyncIterable<WebEvent>
+      },
+    })
+  // Each round, search and page read is matched against the client's own
+  // request too, so the filters that select it cover every step serving it.
+  const subject = {
+    path: "/responses",
+    ...(typeof payload.model === "string" ? { model: payload.model } : {}),
+    body: JSON.stringify(payload),
+  }
+  return (await (gatewaySearch ?
+    withInterceptMatchSubject(subject, run)
+  : run())) as CreateResponsesReturn
 }
 
 const createResponsesCore = async (

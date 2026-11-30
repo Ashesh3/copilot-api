@@ -25,12 +25,14 @@ import { withRequestSnapshot } from "~/lib/storage/request-snapshot"
 import { getStorageRuntime } from "~/lib/storage/runtime"
 import { getHistoryRuntime } from "~/lib/telemetry-writer"
 import { tokenPool } from "~/lib/token-pool"
-import { requestedWebPages } from "~/services/copilot/hosted-web-search"
 import {
   buildWebSearchQuery,
   executeWebSearch,
   resetWebSearchSessionsForTest,
 } from "~/services/copilot/mcp-web-search"
+import { requestedWebPages } from "~/services/web/page-urls"
+import { runWithWebTools, webToolsContext } from "~/services/web/tool-context"
+import { executeManagedWebCall } from "~/services/web/tool-executor"
 
 import { isGithubOrigin } from "./helpers/github-origin"
 import {
@@ -359,6 +361,86 @@ test("a URL requested through web_search is opened entirely by GitHub", async ()
   expect(JSON.stringify(requests[0].body)).toContain("https://pages.test/guide")
   expect(JSON.stringify(requests[0].body)).not.toContain("_copilot_web_search")
 })
+
+const cachedSource = {
+  type: "web_search",
+  external_web_access: false,
+  filters: { allowed_domains: ["pages.test"] },
+  user_location: { type: "approximate", city: "Berlin" },
+}
+
+function runDeclared(replacesHosted: boolean) {
+  const context = runWithWebTools({ tools: [cachedSource] }, () =>
+    webToolsContext(),
+  )
+  if (!context) throw new Error("Missing web tool context")
+  return async (query: string) =>
+    await executeManagedWebCall(
+      { id: "call_page", name: "web_search", input: { query } },
+      {
+        kind: "search",
+        maxUses: 8,
+        source: cachedSource,
+        ...(replacesHosted ? { replacesHosted: true as const } : {}),
+      },
+      { context },
+    )
+}
+
+test("a gateway-run search keeps the declaration's cached-only access, domains and location", async () => {
+  const run = runDeclared(true)
+
+  const read = await run("Open https://pages.test/guide")
+  expect(read.text).toContain("REMOTE_PAGE_EVIDENCE")
+  expect(requests[0].body.tools).toEqual([
+    {
+      type: "web_search",
+      external_web_access: false,
+      filters: { allowed_domains: ["pages.test"] },
+    },
+  ])
+
+  requests.length = 0
+  const outside = await run("Open https://other.test/page")
+  expect(outside).toMatchObject({ isError: true })
+  expect(outside.text).toContain("outside the domains")
+  expect(requests).toHaveLength(0)
+
+  // The MCP search has no cached mode, so a query still searches live.
+  expect((await run("latest scanner rules")).text).toBe("MCP_SEARCH_ONLY")
+  const search = requests.find(
+    (request) => request.body.method === "tools/call",
+  )
+  expect(JSON.stringify(search?.body.params)).toContain("Berlin")
+})
+
+test("a search the gateway always ran keeps its live page reads", async () => {
+  const run = runDeclared(false)
+
+  const read = await run("Open https://pages.test/guide")
+  expect(read.text).toContain("REMOTE_PAGE_EVIDENCE")
+  expect(requests[0].body.tools).toEqual([
+    { type: "web_search", external_web_access: true },
+  ])
+})
+
+test.each([
+  ["https://docs.pages.test/guide", "pages.test"],
+  ["https://docs.pages.test./guide", "pages.test"],
+  ["https://docs.pages.test/guide", "*.pages.test."],
+  ["https://bücher.test/guide", "bücher.test"],
+  ["https://xn--bcher-kva.test/guide", "https://BÜCHER.test/"],
+])(
+  "a blocked domain is never opened (%s, blocked %s)",
+  async (url, blocked) => {
+    const text = await executeWebSearch("Read the page", undefined, {
+      pageUrls: [url],
+      limits: { blocked: [blocked] },
+    })
+    expect(text).toMatch(/^Web search error: .*outside the domains/)
+    expect(requests).toHaveLength(0)
+  },
+)
 
 test.each([
   "no-action",

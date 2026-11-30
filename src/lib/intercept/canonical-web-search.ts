@@ -1,11 +1,11 @@
-import type { ManagedWebSearchReplay } from "~/routes/responses/messages-web-search"
+import type { ManagedWebSearchReplay } from "~/services/web/web-search-replay"
 
 import { isRecord } from "~/lib/native-passthrough"
 import {
   managedWebSearchAction,
   readManagedWebSearchReplay,
   writeManagedWebSearchReplay,
-} from "~/routes/responses/messages-web-search"
+} from "~/services/web/web-search-replay"
 
 import type { CanonicalItem } from "./types"
 

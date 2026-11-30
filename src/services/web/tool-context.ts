@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 
 import { LocalHTTPError } from "~/lib/error"
+import { TOOL_CONTAINER_ITEMS } from "~/lib/intercept/upstream-web-tools"
 import { parseReasoningEffort } from "~/lib/model-suffix"
 import { parseRoutingMetadataRecord } from "~/lib/routing-affinity"
 
@@ -13,6 +14,11 @@ export interface ManagedWebTool {
   source: Record<string, unknown>
   /** Droid's own WebSearch or FetchUrl, answered with replay carriers. */
   droid?: DroidWebToolKind
+  /**
+   * A hosted search the gateway runs in Copilot's place while Intercept may
+   * hold its traffic, so the declaration binds it as Copilot would.
+   */
+  replacesHosted?: true
 }
 export interface WebToolsContext {
   enabled: boolean
@@ -65,11 +71,7 @@ function toolDeclarations(
     )
   if (Array.isArray(source.input))
     for (const item of source.input)
-      if (
-        isRecord(item)
-        && (item.type === "additional_tools"
-          || item.type === "tool_search_output")
-      )
+      if (isRecord(item) && TOOL_CONTAINER_ITEMS.has(String(item.type)))
         declarations.push(...toolDeclarations(item))
   return declarations
 }
@@ -331,6 +333,11 @@ export interface PreparedManagedWebTools {
   payload: Record<string, unknown> & { tools?: Array<Record<string, unknown>> }
   managed: Map<string, ManagedWebTool>
   context?: WebToolsContext
+  /**
+   * Answered searches reach the native Responses client as replayable
+   * `web_search_call` items, so a round may hand off to client tools.
+   */
+  replayable?: boolean
 }
 function availableName(base: string, names: Set<string>): string {
   let name = base
@@ -343,6 +350,11 @@ interface WebPreparationOptions {
   disabled?: boolean
   hostedDefault?: boolean
   nativeResponses?: boolean
+  /**
+   * Intercept may hold this traffic: the gateway answers hosted search itself
+   * instead of the upstream, one round per search, so Intercept sees each.
+   */
+  gatewaySearch?: boolean
 }
 
 function allowsManagedCombination(
@@ -439,6 +451,169 @@ function offersHostedDefault(
   )
 }
 
+/** Rewrites one request's tool declarations, collecting the tools the gateway answers. */
+class ManagedDeclarations {
+  readonly managed = new Map<string, ManagedWebTool>()
+  /** The function that replaced the first hosted search declaration. */
+  private hostedName: string | undefined
+  private readonly kinds = new Set<ManagedWebTool["kind"]>()
+  private readonly names: Set<string>
+  private readonly active: WebToolsContext
+  private readonly protocol: WebProtocol
+  private readonly gatewaySearch: boolean
+
+  constructor(options: {
+    active: WebToolsContext
+    protocol: WebProtocol
+    gatewaySearch: boolean
+    nativeHosted: boolean
+    tools: ReadonlyArray<Record<string, unknown>>
+  }) {
+    this.active = options.active
+    this.protocol = options.protocol
+    this.gatewaySearch = options.gatewaySearch
+    if (options.nativeHosted) this.kinds.add("search")
+    this.names = new Set([
+      ...options.active.callerNames,
+      ...options.tools
+        .map((tool) => toolName(tool))
+        .filter((name): name is string => typeof name === "string"),
+    ])
+  }
+
+  /** The declaration sent upstream in place of one client declaration. */
+  // eslint-disable-next-line complexity -- Ownership distinguishes typed, translated, client and reentered declarations.
+  declare(tool: Record<string, unknown>): Record<string, unknown> {
+    const { active, protocol } = this
+    const name = toolName(tool)
+    const type = typeof tool.type === "string" ? tool.type : ""
+    const hostedSearch = /^web_search(?:_[a-z\d]+)*$/.test(type)
+    // Native hosted tools are selected by type, not the function-name space.
+    if (protocol === "responses" && hostedSearch) {
+      if (!this.gatewaySearch) {
+        this.kinds.add("search")
+        return tool
+      }
+      const replaced = this.manage(name ?? "web_search", {
+        ...definition("search", tool),
+        replacesHosted: true,
+      })
+      this.hostedName ??= toolName(replaced)
+      return replaced
+    }
+    const injected = name ? active.injected.get(name) : undefined
+    if (name && injected && !active.callerNames.has(name)) {
+      this.managed.set(name, injected)
+      this.kinds.add(injected.kind)
+      return customTool(name, protocol)
+    }
+    if (
+      (hostedSearch && !active.callerNames.has(name ?? "web_search"))
+      || (name === "web_search" && !active.callerNames.has(name))
+    ) {
+      this.kinds.add("search")
+      return tool
+    }
+    const requested =
+      name && !active.callerNames.has(name) ?
+        active.requested.get(name)
+      : undefined
+    let selected = requested
+    if (hostedSearch) selected = definition("search", tool)
+    if (!selected) return tool
+    return this.manage(name ?? "web_search", selected)
+  }
+
+  /** The search declaration to add when no client declaration provides one. */
+  defaults(hostedDefault: boolean): Array<Record<string, unknown>> {
+    if (this.kinds.has("search")) return []
+    if (hostedDefault && !this.gatewaySearch) return [{ type: "web_search" }]
+    const [preferred, tool] = defaultManagedTool(this.active)
+    const name = availableName(preferred, this.names)
+    this.managed.set(name, tool)
+    this.active.injected.set(name, tool)
+    // The function stands in for the hosted default a choice may force.
+    if (hostedDefault) this.hostedName ??= name
+    return [customTool(name, this.protocol)]
+  }
+
+  /**
+   * A choice forcing hosted search, directly or in an `allowed_tools` list,
+   * names the function that replaced it instead.
+   */
+  toolChoice(choice: unknown): unknown {
+    const name = this.hostedName
+    if (!name || !isRecord(choice)) return choice
+    if (isHostedSearch(choice)) return { type: "function", name }
+    if (choice.type !== "allowed_tools" || !Array.isArray(choice.tools))
+      return choice
+    const tools = choice.tools.map((tool: unknown) =>
+      isRecord(tool) && isHostedSearch(tool) ?
+        { type: "function", name }
+      : tool,
+    )
+    return { ...choice, tools }
+  }
+
+  /**
+   * While the gateway runs search, a hosted search declared inside an input
+   * item is replaced like a top-level one, so it cannot run inside the
+   * upstream call.
+   */
+  declareNested(payload: Record<string, unknown>): void {
+    if (!this.gatewaySearch || !Array.isArray(payload.input)) return
+    payload.input = payload.input.map((item: unknown) => {
+      if (
+        !isRecord(item)
+        || !TOOL_CONTAINER_ITEMS.has(String(item.type))
+        || !Array.isArray(item.tools)
+        || !item.tools.some(
+          (tool: unknown) => isRecord(tool) && isHostedSearch(tool),
+        )
+      )
+        return item
+      return {
+        ...item,
+        tools: item.tools.map((tool: unknown) =>
+          isRecord(tool) && isHostedSearch(tool) ? this.declare(tool) : tool,
+        ),
+      }
+    })
+  }
+
+  private manage(
+    name: string,
+    selected: ManagedWebTool,
+  ): Record<string, unknown> {
+    let actualName = name
+    // A typed server tool can share a label with a client function or namespace.
+    // Only the typed declaration is renamed; a forced client tool choice stays intact.
+    if (this.active.callerNames.has(actualName) || this.managed.has(actualName))
+      actualName = availableName(`_copilot_web_${selected.kind}`, this.names)
+    else this.names.add(actualName)
+    this.managed.set(actualName, selected)
+    this.active.injected.set(actualName, selected)
+    this.kinds.add(selected.kind)
+    return customTool(actualName, this.protocol)
+  }
+}
+
+/**
+ * Whether the gateway runs hosted search itself (Intercept may hold the
+ * traffic), and whether the client keeps those searches in its own history.
+ */
+function gatewaySearchMode(
+  protocol: WebProtocol,
+  options: WebPreparationOptions,
+): { gatewaySearch: boolean; replayable: boolean } {
+  const gatewaySearch =
+    options.gatewaySearch === true && protocol === "responses"
+  return {
+    gatewaySearch,
+    replayable: gatewaySearch && options.nativeResponses === true,
+  }
+}
+
 export function prepareManagedWebTools(
   source: Record<string, unknown>,
   protocol: WebProtocol,
@@ -458,6 +633,7 @@ export function prepareManagedWebTools(
   if (droid) return droid
   const hostedDefault = offersHostedDefault(protocol, options, active)
   const nativeHosted = usesHostedSearch(source, protocol)
+  const { gatewaySearch, replayable } = gatewaySearchMode(protocol, options)
   // Stateless translated protocols cannot replay hidden search results after a
   // client-tool handoff. Do not introduce this unsupported combination by default.
   if (
@@ -468,72 +644,32 @@ export function prepareManagedWebTools(
     )
   )
     return unchanged
-  if (!active.enabled || !allowsDefaults(source))
-    return { payload: source as PreparedManagedWebTools["payload"], managed }
+  // Under Intercept a declared hosted search still runs in the gateway even
+  // where no default tools are added.
+  const defaultsAllowed = active.enabled && allowsDefaults(source)
+  if (!defaultsAllowed && (!gatewaySearch || !nativeHosted)) return unchanged
   const payload = structuredClone(source) as PreparedManagedWebTools["payload"]
   const tools =
     Array.isArray(payload.tools) ?
       payload.tools.filter((item: unknown) => isRecord(item))
     : []
-  const kinds = new Set<ManagedWebTool["kind"]>(nativeHosted ? ["search"] : [])
-  const names = new Set([
-    ...active.callerNames,
-    ...tools
-      .map((tool) => toolName(tool))
-      .filter((name): name is string => typeof name === "string"),
-  ])
-  // eslint-disable-next-line complexity -- Ownership distinguishes typed, translated, client and reentered declarations.
-  payload.tools = tools.map((tool) => {
-    const name = toolName(tool)
-    const type = typeof tool.type === "string" ? tool.type : ""
-    const hostedSearch = /^web_search(?:_[a-z\d]+)*$/.test(type)
-    // Native hosted tools are selected by type, not the function-name space.
-    if (protocol === "responses" && hostedSearch) {
-      kinds.add("search")
-      return tool
-    }
-    const injected = name ? active.injected.get(name) : undefined
-    if (name && injected && !active.callerNames.has(name)) {
-      managed.set(name, injected)
-      kinds.add(injected.kind)
-      return customTool(name, protocol)
-    }
-    if (
-      (hostedSearch && !active.callerNames.has(name ?? "web_search"))
-      || (name === "web_search" && !active.callerNames.has(name))
-    ) {
-      kinds.add("search")
-      return tool
-    }
-    const requested =
-      name && !active.callerNames.has(name) ?
-        active.requested.get(name)
-      : undefined
-    let selected = requested
-    if (hostedSearch) selected = definition("search", tool)
-    if (!selected) return tool
-    let actualName = name ?? "web_search"
-    // A typed server tool can share a label with a client function or namespace.
-    // Only the typed declaration is renamed; a forced client tool choice stays intact.
-    if (active.callerNames.has(actualName) || managed.has(actualName))
-      actualName = availableName(`_copilot_web_${selected.kind}`, names)
-    else names.add(actualName)
-    managed.set(actualName, selected)
-    active.injected.set(actualName, selected)
-    kinds.add(selected.kind)
-    return customTool(actualName, protocol)
+  const declarations = new ManagedDeclarations({
+    active,
+    protocol,
+    gatewaySearch,
+    nativeHosted,
+    tools,
   })
-  for (const kind of ["search"] as const) {
-    if (kinds.has(kind)) continue
-    if (hostedDefault) {
-      payload.tools.push({ type: "web_search" })
-      continue
-    }
-    const [preferred, tool] = defaultManagedTool(active)
-    const name = availableName(preferred, names)
-    managed.set(name, tool)
-    active.injected.set(name, tool)
-    payload.tools.push(customTool(name, protocol))
+  payload.tools = tools.map((tool) => declarations.declare(tool))
+  declarations.declareNested(payload)
+  if (defaultsAllowed)
+    payload.tools.push(...declarations.defaults(hostedDefault))
+  if (payload.tool_choice !== undefined)
+    payload.tool_choice = declarations.toolChoice(payload.tool_choice)
+  return {
+    payload,
+    managed: declarations.managed,
+    context: active,
+    ...(replayable ? { replayable: true } : {}),
   }
-  return { payload, managed, context: active }
 }

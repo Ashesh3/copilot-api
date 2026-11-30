@@ -217,6 +217,35 @@ export function shouldIntercept(
   return matchesInterceptFilters(config.filters, ctx)
 }
 
+const RESPONSE_BODY_UNKNOWN: ReadonlySet<InterceptFilterCondition["field"]> =
+  new Set(["responseBody"])
+
+/**
+ * Whether the filters could still match once the `undecided` fields are
+ * known. `true` means "possibly": undecided conditions count as matching.
+ */
+export function filtersMayMatch(
+  config: InterceptConfig,
+  ctx: InterceptMatchContext,
+  undecided: ReadonlySet<InterceptFilterCondition["field"]>,
+): boolean {
+  if (!config.enabled || !directionMatchesPhase(config.direction, ctx.phase)) {
+    return false
+  }
+  const { filters } = config
+  if (!filters.enabled) return true
+  const active = filters.conditions.filter((condition) => condition.enabled)
+  if (active.length === 0) return true
+  const known = active.filter((condition) => !undecided.has(condition.field))
+  if (filters.matchMode === "any") {
+    return (
+      known.length < active.length
+      || known.some((condition) => evaluateFilterCondition(condition, ctx))
+    )
+  }
+  return known.every((condition) => evaluateFilterCondition(condition, ctx))
+}
+
 /**
  * Decide from metadata alone whether a response could still be held, so that
  * streams which cannot match are returned before any body is read.
@@ -226,21 +255,7 @@ export function responseMayMatch(
   config: InterceptConfig,
   ctx: InterceptMatchContext,
 ): boolean {
-  if (!config.enabled || !directionMatchesPhase(config.direction, ctx.phase)) {
-    return false
-  }
-  const { filters } = config
-  if (!filters.enabled) return true
-  const active = filters.conditions.filter((condition) => condition.enabled)
-  if (active.length === 0) return true
-  const known = active.filter((condition) => condition.field !== "responseBody")
-  if (filters.matchMode === "any") {
-    return (
-      known.length < active.length
-      || known.some((condition) => evaluateFilterCondition(condition, ctx))
-    )
-  }
-  return known.every((condition) => evaluateFilterCondition(condition, ctx))
+  return filtersMayMatch(config, ctx, RESPONSE_BODY_UNKNOWN)
 }
 
 /**

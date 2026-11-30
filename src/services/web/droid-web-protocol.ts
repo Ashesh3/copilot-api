@@ -173,7 +173,7 @@ function isResponsesCarrier(item: unknown): item is JsonRecord {
   )
 }
 
-const RESPONSES_CALL_TYPES = new Set([
+export const RESPONSES_CALL_TYPES: ReadonlySet<string> = new Set([
   "apply_patch_call",
   "computer_call",
   "custom_tool_call",

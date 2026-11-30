@@ -1,6 +1,7 @@
 import consola from "consola"
 import { createHash, randomUUID } from "node:crypto"
 
+import type { UpstreamSendReason } from "~/lib/routing-telemetry"
 import type { Account } from "~/lib/token-pool"
 
 import {
@@ -16,6 +17,11 @@ import {
 } from "~/lib/account-routing-selection"
 import { getAccountsService } from "~/lib/accounts-service"
 import { LocalHTTPError } from "~/lib/error"
+import { isInterceptControlError } from "~/lib/intercept/items"
+import {
+  interceptLogicalSend,
+  interceptUpstreamSend,
+} from "~/lib/intercept/upstream"
 import {
   getClientSessionId,
   setLastUsedRoutedAccountId,
@@ -28,16 +34,13 @@ import { peekStorageRuntime } from "~/lib/storage/runtime"
 import { tokenPool } from "~/lib/token-pool"
 import { copilotBaseUrl } from "~/services/copilot/copilot-client"
 import { createCopilotTransportInit } from "~/services/copilot/transport-options"
+import { pageUrl, requestedWebPages } from "~/services/web/page-urls"
 import {
   isCallerOwnedWebSearch,
   webToolError,
 } from "~/services/web/tool-context"
 
-import {
-  executeHostedPageRead,
-  pageUrl,
-  requestedWebPages,
-} from "./hosted-web-search"
+import { executeHostedPageRead, type PageReadLimits } from "./hosted-web-search"
 
 // --- MCP Session State ---
 
@@ -90,6 +93,8 @@ interface McpFetchOptions {
   credentials: McpCredentials
   sessionId: string | null
   signal?: AbortSignal
+  /** The JSON-RPC body to send instead, as Intercept approved it. */
+  body?: string
 }
 
 export interface WebSearchExecutionOptions {
@@ -97,6 +102,8 @@ export interface WebSearchExecutionOptions {
   sessionId?: string
   /** Explicit command targets; [] keeps prior-context URLs from changing search routing. */
   pageUrls?: ReadonlyArray<string>
+  /** What the search declaration lets page reads do. */
+  limits?: PageReadLimits
 }
 
 export interface WebSearchToolOptions {
@@ -240,7 +247,7 @@ const mcpFetch = async (
     createCopilotTransportInit({
       method: "POST",
       headers: mcpHeaders(options.credentials, options.sessionId),
-      body: JSON.stringify(body),
+      body: options.body ?? JSON.stringify(body),
       signal: options.signal,
     }),
   )
@@ -403,6 +410,7 @@ const executeWebSearchTurn = async (
         account: credentials.account,
         modelId: options.modelId,
         signal,
+        limits: options.limits,
       })
     // Capture session ID locally so concurrent calls don't interfere
     const sessionId = await ensureSession(credentials)
@@ -417,32 +425,12 @@ const executeWebSearchTurn = async (
       id: randomUUID(),
     }
 
-    const response = await mcpFetch(request, {
+    const response = await sendSearchCall(request, {
       credentials,
       sessionId,
       signal,
     })
-
     if (!response.ok) {
-      // Session may have expired — invalidate and retry once
-      if (MCP_SESSION_RETRY_STATUSES.has(response.status)) {
-        consola.warn("MCP session expired, re-initializing")
-        invalidateSession(credentials, sessionId)
-        const newSessionId = await ensureSession(credentials)
-
-        const retryResponse = await mcpFetch(request, {
-          credentials,
-          sessionId: newSessionId,
-          signal,
-        })
-        if (!retryResponse.ok) {
-          const errorText = await retryResponse.text()
-          consola.error("MCP web_search retry failed:", errorText)
-          return `Web search failed: ${retryResponse.status}`
-        }
-        return parseSearchResponse(await parseResponseBody(retryResponse))
-      }
-
       const errorText = await response.text()
       consola.error("MCP web_search failed:", errorText)
       return `Web search failed: ${response.status}`
@@ -452,6 +440,7 @@ const executeWebSearchTurn = async (
   } catch (error: unknown) {
     if (
       isConversationOwnershipError(error)
+      || isInterceptControlError(error)
       || signal?.aborted
       || (error instanceof Error && error.name === "AbortError")
     ) {
@@ -463,6 +452,51 @@ const executeWebSearchTurn = async (
     mcpSessions.clear()
     return `Web search failed: ${message}`
   }
+}
+
+/**
+ * The search call goes through Intercept like an inference request, so the
+ * operator can hold its query and its results. An expired session is renewed
+ * once; the retry carries the decision made on the query.
+ */
+async function sendSearchCall(
+  request: JsonRpcRequest,
+  options: McpFetchOptions & { sessionId: string },
+): Promise<Response> {
+  const { credentials, signal } = options
+  const send = async (sessionId: string, reason: UpstreamSendReason) => {
+    // The filters see the headers sent, except the credential.
+    const { Authorization: _credential, ...headers } = mcpHeaders(
+      credentials,
+      sessionId,
+    )
+    return await interceptUpstreamSend(
+      {
+        method: "POST",
+        path: MCP_PATH,
+        url: `${credentials.baseUrl}${MCP_PATH}`,
+        upstream: "copilot",
+        headers,
+        body: JSON.stringify(request),
+        signal,
+        reason,
+      },
+      async (body) =>
+        await mcpFetch(request, { credentials, sessionId, signal, body }),
+    )
+  }
+  const { response } = await interceptLogicalSend(async () => {
+    const first = await send(options.sessionId, "initial")
+    if (first.ok || !MCP_SESSION_RETRY_STATUSES.has(first.status))
+      return { response: first }
+    consola.warn("MCP session expired, re-initializing")
+    await first.body?.cancel()
+    invalidateSession(credentials, options.sessionId)
+    return {
+      response: await send(await ensureSession(credentials), "token_refresh"),
+    }
+  })
+  return response
 }
 
 const parseSearchResponse = (json: unknown): string => {
@@ -568,6 +602,9 @@ export const getWebSearchToolOptions = (
   }
 }
 
+const locationConstraint = (location: Record<string, unknown>): string =>
+  `Use this approximate user location when relevant: ${JSON.stringify(location)}.`
+
 const describeWebSearch = (options: WebSearchToolOptions): string => {
   const constraints: Array<string> = []
   if (options.allowedDomains) {
@@ -581,9 +618,7 @@ const describeWebSearch = (options: WebSearchToolOptions): string => {
     )
   }
   if (options.userLocation) {
-    constraints.push(
-      `Use this approximate user location when relevant: ${JSON.stringify(options.userLocation)}.`,
-    )
+    constraints.push(locationConstraint(options.userLocation))
   }
 
   return [
@@ -698,9 +733,15 @@ export const isResponsesWebSearchFunctionTool = (tool: unknown): boolean =>
   && tool.type === "function"
   && tool.name === MCP_WEB_SEARCH_TOOL
 
+/**
+ * The query to search, with the declaration's constraints. `userLocation`
+ * is the approximate location a hosted search the gateway runs in Copilot's
+ * place was declared with.
+ */
 export const buildWebSearchQuery = (
   rawArguments: string,
   functionTool?: unknown,
+  options: { userLocation?: Record<string, unknown> } = {},
 ): string => {
   let query = rawArguments
   let argumentOptions: WebSearchToolOptions = {}
@@ -746,6 +787,9 @@ export const buildWebSearchQuery = (
   }
   if (blockedDomains) {
     constraints.push(`Do not use sources from: ${blockedDomains.join(", ")}.`)
+  }
+  if (options.userLocation) {
+    constraints.push(locationConstraint(options.userLocation))
   }
 
   return constraints.length > 0 ?

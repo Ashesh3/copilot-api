@@ -157,6 +157,32 @@ export function isUnsuccessfulWebResponse(
   return response.status === "failed" || response.status === "incomplete"
 }
 
+/**
+ * The tool choice for a continuation: no longer forced, so the model can
+ * answer, but an `allowed_tools` selection still limits it to the tools it
+ * allowed.
+ */
+function continuationChoice(choice: unknown, protocol: WebProtocol): unknown {
+  if (protocol === "messages")
+    return {
+      type: "auto",
+      ...((
+        isRecord(choice)
+        && typeof choice.disable_parallel_tool_use === "boolean"
+      ) ?
+        { disable_parallel_tool_use: choice.disable_parallel_tool_use }
+      : {}),
+    }
+  if (!isRecord(choice) || choice.type !== "allowed_tools") return "auto"
+  // Chat nests the selection; Responses keeps it at the top level.
+  if (isRecord(choice.allowed_tools))
+    return {
+      ...choice,
+      allowed_tools: { ...choice.allowed_tools, mode: "auto" },
+    }
+  return { ...choice, mode: "auto" }
+}
+
 export function continuationPayload(
   payload: Record<string, unknown>,
   response: Record<string, unknown>,
@@ -168,22 +194,7 @@ export function continuationPayload(
   const { completed, protocol } = options
   const next = {
     ...payload,
-    tool_choice:
-      protocol === "messages" ?
-        {
-          type: "auto",
-          ...((
-            isRecord(payload.tool_choice)
-            && typeof payload.tool_choice.disable_parallel_tool_use
-              === "boolean"
-          ) ?
-            {
-              disable_parallel_tool_use:
-                payload.tool_choice.disable_parallel_tool_use,
-            }
-          : {}),
-        }
-      : "auto",
+    tool_choice: continuationChoice(payload.tool_choice, protocol),
   }
   if (protocol === "messages")
     return {

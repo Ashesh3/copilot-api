@@ -168,6 +168,15 @@ parse, or cache them, and has no local-fetch fallback.**
   so later turns lose the search results and the reasoning that followed them.
   Hosted `web_search` offered without client tools runs through the gateway
   there, instead of reaching the client as a function call it cannot run.
+- While Intercept may hold a request (Intercept on and the filters can match
+  it or its response), every Responses request gets the same treatment:
+  hosted `web_search`, declared by the client or added by default, becomes a
+  gateway-run `web_search` function, so each search is its own upstream round
+  that Intercept can hold. A native Responses client sees a replayable
+  `web_search_call` per search, and rounds after a search may still hand off
+  to client tools; a translated client sees only the final answer.
+  Native Responses restores replayed state from either route as the
+  `function_call` and `function_call_output` the model saw.
 - Factory Droid's own `WebSearch` and `FetchUrl` tools run through the gateway
   in the same way, with visible narration and a replayable carrier; see
   [Factory Droid](#factory-droid).
@@ -895,6 +904,45 @@ a WebSocket (`/dashboard/api/intercept/ws`, admin session and admin origin
 required, so set `COPILOT_ADMIN_ORIGIN` behind a proxy) and polls while it is
 disconnected. A reverse proxy must pass WebSocket upgrades for that path; the
 nginx public-domain template has a location for it.
+
+Copilot runs a hosted `web_search` inside the one upstream call that declares
+it, so its searches and the pages it opens never pass through the gateway.
+While Intercept may hold a request or its response (it is on and the filters
+can match), no web search or page read happens out of its sight:
+
+- The gateway runs hosted search itself (see
+  [GitHub-hosted web search](#github-hosted-web-search-and-page-reading)).
+  The response carrying the model's search call (its query or URL), the
+  GitHub-hosted page read for a URL, the Copilot MCP search call for a query,
+  and the next request carrying the result are each held separately. The
+  search, its results, and the text the model reads can all be edited before
+  the model answers; the search the client keeps replays the approved text.
+  Removing a search call and its result from the held request leaves the
+  search out of the client's history; an edit that sends a result as
+  structured content instead of text is refused, since the client could not
+  replay it. A later held request may still edit an earlier result: that
+  edit carries into the gateway's later rounds, but the client keeps the
+  result it was given, as with any edit to earlier history.
+  The declaration still binds the search as it would bind Copilot's: its
+  approximate `user_location` goes with each query, and with
+  `external_web_access: false` a page is read from cache only, and a page
+  outside its allowed (or inside its blocked) domains is not opened. A query
+  search uses Copilot's MCP search, which has no cached-only mode, so it
+  searches live as it does without Intercept. Each search adds an upstream
+  round trip.
+- A web tool an upstream would still run inside its own call (Responses
+  `web_search`, Anthropic `web_search_*` and `web_fetch_*` server tools,
+  Chat `web_search_options`) is removed from the request, with any tool choice
+  that forced it, including one an operator's edit adds or one declared
+  inside an `additional_tools` or `tool_search_output` input item. The
+  gateway's page reader, itself a held request, is the only request that
+  keeps Copilot's hosted search.
+- Each step is matched by the filters against both itself and the client's
+  own request (its path, model and body), so filters that select a client's
+  request cover every step that serves it, the MCP search and the page read
+  included, in either direction. While deciding whether to run search in
+  the gateway, conditions on headers and the final request body count as
+  matching.
 
 Items can hold thousands of messages and tool blocks, so the Intercept page
 renders only the messages in view and the queue and history lists a page at a

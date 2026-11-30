@@ -1,9 +1,10 @@
-import { pageUrl } from "~/services/copilot/hosted-web-search"
 import { executeWebSearch } from "~/services/copilot/mcp-web-search"
 
 import type { DroidWebToolKind } from "./droid-web-protocol"
 import type { ManagedWebTool, WebToolsContext } from "./tool-context"
 import type { ManagedToolResult, WebToolCall } from "./tool-executor"
+
+import { pageUrl } from "./page-urls"
 
 /** One result must fit the model's context next to the rest of the turn. */
 const MAX_RESULT_CHARACTERS = 100_000

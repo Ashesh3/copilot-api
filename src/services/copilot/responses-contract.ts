@@ -15,6 +15,7 @@ import { isChatReasoningEnvelope } from "~/routes/responses/chat-reasoning-prove
 import { ANTHROPIC_REASONING_ENVELOPE_PREFIX } from "~/routes/responses/messages-reasoning-provenance"
 import { expandDroidResponsesCarriers } from "~/services/web/droid-web-protocol"
 import { withoutLegacyWebResults } from "~/services/web/legacy-history"
+import { expandReplayedSearches } from "~/services/web/web-search-replay"
 
 import type { ResponseInputMessage, ResponsesPayload } from "./create-responses"
 
@@ -107,8 +108,10 @@ export function finalizeResponsesRequest(
 ): PreparedResponsesRequest {
   const prepared = prepareLegacyResponsesRequest(payload)
   if (Array.isArray(prepared.body.input))
-    prepared.body.input = expandDroidResponsesCarriers(
-      withoutLegacyWebResults(prepared.body.input),
+    prepared.body.input = expandReplayedSearches(
+      expandDroidResponsesCarriers(
+        withoutLegacyWebResults(prepared.body.input),
+      ),
     )
   stripForeignReasoningEnvelopes(prepared.body)
   if (
@@ -142,8 +145,8 @@ export function finalizeNativeResponsesRequest(
   }
   const body = structuredClone(sourceSnapshot) as ResponsesWireBody
   if (Array.isArray(body.input))
-    body.input = expandDroidResponsesCarriers(
-      withoutLegacyWebResults(body.input),
+    body.input = expandReplayedSearches(
+      expandDroidResponsesCarriers(withoutLegacyWebResults(body.input)),
     )
   const normalizationClasses = [...prepared.normalizationClasses]
   body.model = options.model

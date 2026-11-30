@@ -12,7 +12,7 @@ import { adaptResponsesToMessagesCandidate } from "~/routes/responses/messages-b
 import {
   readManagedWebSearchReplay,
   writeManagedWebSearchReplay,
-} from "~/routes/responses/messages-web-search"
+} from "~/services/web/web-search-replay"
 
 import { mergeTurns } from "./helpers/messages-turns"
 

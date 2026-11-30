@@ -132,6 +132,37 @@ test("an unfinished round still answers its call before the next user turn", asy
   ])
 })
 
+test("text after a bridged round's last search stays in its assistant turn", async () => {
+  const after = { type: "text", text: "Reading A." }
+  const round: ManagedWebRound = {
+    response: { id: "msg_round", content: [SEARCH_A, after] },
+    completed: [ROUND.completed[0]],
+  }
+  const output = anthropicResponseToResponsesResult(
+    FINAL,
+    MODEL,
+    { model: MODEL, input: [] },
+    { managedRounds: [round] },
+  ).output as Array<ResponseInputItem>
+
+  const candidate = await adaptResponsesToMessagesCandidate({
+    source: { model: MODEL, input: [USER, ...output, NEXT] },
+  })
+
+  expect(mergeTurns(candidate.payload.messages)).toEqual([
+    { role: "user", content: [{ type: "text", text: USER.content }] },
+    { role: "assistant", content: [SEARCH_A, after] },
+    {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "toolu_a", content: "A notes" },
+      ],
+    },
+    { role: "assistant", content: FINAL.content },
+    { role: "user", content: [{ type: "text", text: NEXT.content }] },
+  ])
+})
+
 test("a tool-less turn declares the replayed search tool for the gateway", async () => {
   const source = { model: MODEL, input: [USER, ...bridgedOutput(), NEXT] }
 

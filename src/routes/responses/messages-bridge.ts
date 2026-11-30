@@ -23,6 +23,7 @@ import type {
   ResponseInputItem,
   ResponseOutputMessage,
   ResponseOutputItem,
+  ResponseOutputWebSearchCall,
   ResponsesPayload,
   ResponsesResult,
   ResponseUsage,
@@ -53,6 +54,10 @@ import {
   createRetryBudget,
 } from "~/services/copilot/transport-retry"
 import { adoptManagedWebSearchTool } from "~/services/web/tool-context"
+import {
+  readManagedWebSearchReplay,
+  withRoundEnd,
+} from "~/services/web/web-search-replay"
 
 import type { ResponsesAttachmentCache } from "./attachment-cache"
 
@@ -94,7 +99,6 @@ import {
   declareReplayedWebSearchTools,
   ManagedWebSearchHistory,
   managedWebSearchCalls,
-  readManagedWebSearchReplay,
 } from "./messages-web-search"
 import { omitOptionalResponsesWebSearch } from "./optional-web-search"
 import { associateResponsesFunctionCalls } from "./tool-call-association"
@@ -1577,6 +1581,8 @@ function convertManagedWebRound(
   options: AnthropicOutputOptions,
 ): void {
   const calls = managedWebSearchCalls(round)
+  const lastId = [...calls.keys()].at(-1)
+  let last: { position: number; call: ResponseOutputWebSearchCall } | undefined
   const firstMessage = state.assistantMessages.length
   const content: Array<unknown> =
     Array.isArray(round.response.content) ? round.response.content : []
@@ -1586,9 +1592,18 @@ function convertManagedWebRound(
       rawBlock.type === "tool_use" && typeof rawBlock.id === "string" ?
         calls.get(rawBlock.id)
       : undefined
-    if (call) state.output.push(call)
-    else convertAssistantBlock(state, rawBlock, { ...options, narration: true })
+    if (call) {
+      if (rawBlock.id === lastId) last = { position: state.output.length, call }
+      state.output.push(call)
+    } else
+      convertAssistantBlock(state, rawBlock, { ...options, narration: true })
   }
+  // A replay keeps the round's later items before its results.
+  if (last)
+    state.output[last.position] = withRoundEnd(
+      last.call,
+      state.output.length - 1 - last.position,
+    )
   for (const message of state.assistantMessages.splice(firstMessage)) {
     message.item.phase = "commentary"
   }
