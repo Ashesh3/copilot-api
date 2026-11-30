@@ -113,19 +113,70 @@ function estimateRowHeight(item: CanonicalItem, canEdit: boolean): number {
   return ROW_CHROME_PX + lines * LINE_PX
 }
 
-const lowered = new WeakMap<CanonicalItem, string>()
+/**
+ * Lowercase that keeps every UTF-16 offset, so a match found in the folded
+ * text is at the same place in the original. `İ` is the one character whose
+ * lowercase is longer; it folds to `i`.
+ */
+function fold(text: string): string {
+  return text.replaceAll("\u0130", "i").toLowerCase()
+}
 
-/** Everything a search may match in an item, lowercased once per item. */
-function searchText(item: CanonicalItem): string {
-  let text = lowered.get(item)
+/** Occurrences beyond this are not counted, so a one-letter search stays fast. */
+const MAX_MATCHES = 10_000
+
+/** One occurrence: its row, and which occurrence in the row's text, or -1 for one in its header fields. */
+interface FindMatch {
+  index: number
+  nth: number
+}
+
+const folded = new WeakMap<CanonicalItem, { head: string; body: string }>()
+
+/** What a search may match in an item, folded once per item. */
+function searchable(item: CanonicalItem): { head: string; body: string } {
+  let text = folded.get(item)
   if (text === undefined) {
-    text = [item.label, item.toolName, item.toolCallId, item.id, itemText(item)]
-      .filter(Boolean)
-      .join("\n")
-      .toLowerCase()
-    lowered.set(item, text)
+    text = {
+      head: fold(
+        [item.label, item.toolName, item.toolCallId, item.id]
+          .filter(Boolean)
+          .join("\n"),
+      ),
+      body: fold(itemText(item)),
+    }
+    folded.set(item, text)
   }
   return text
+}
+
+/** Every occurrence of `needle` (already folded), up to `MAX_MATCHES`. */
+function findMatches(
+  items: Array<CanonicalItem>,
+  needle: string,
+): Array<FindMatch> {
+  const matches: Array<FindMatch> = []
+  for (const [index, item] of items.entries()) {
+    const { head, body } = searchable(item)
+    if (head.includes(needle)) matches.push({ index, nth: -1 })
+    for (
+      let at = body.indexOf(needle), nth = 0;
+      at !== -1 && matches.length < MAX_MATCHES;
+      at = body.indexOf(needle, at + needle.length), nth++
+    )
+      matches.push({ index, nth })
+    if (matches.length === MAX_MATCHES) break
+  }
+  return matches
+}
+
+/** Offset of the `nth` occurrence of `needle` (already folded) in `text`, or -1. */
+function nthOffset(text: string, needle: string, nth: number): number {
+  const haystack = fold(text)
+  let at = haystack.indexOf(needle)
+  for (let seen = 0; seen < nth && at !== -1; seen++)
+    at = haystack.indexOf(needle, at + needle.length)
+  return at
 }
 
 /** Height a text area gives its first `length` characters, wrapped as it wraps them. */
@@ -147,26 +198,32 @@ function textHeight(area: HTMLTextAreaElement, length: number): number {
 }
 
 /**
- * Bring the first `needle` match in a rendered row into view: scrolled to and
- * selected inside its text area, or, for read-only text, by scrolling the list.
+ * Bring a match in a rendered row into view: scrolled to and selected inside
+ * its text area, or, for read-only text, by scrolling the list. A match in the
+ * row's header fields is in view once the row is.
  */
-function revealText(scroller: HTMLElement, row: Element, needle: string) {
+function revealText(
+  scroller: HTMLElement,
+  row: Element,
+  { needle, nth }: { needle: string; nth: number },
+) {
+  if (nth === -1) return
   const area = row.querySelector("textarea")
   if (area) {
-    const at = area.value.toLowerCase().indexOf(needle)
+    const at = nthOffset(area.value, needle, nth)
     if (at === -1) return
-    area.setSelectionRange(at, Math.min(at + needle.length, area.value.length))
+    area.setSelectionRange(at, at + needle.length)
     area.scrollTop = Math.max(0, textHeight(area, at) - area.clientHeight / 2)
     return
   }
   const node = row.querySelector(".intercept-message-text")?.firstChild
   const text = node?.textContent
   if (!node || node.nodeType !== Node.TEXT_NODE || !text) return
-  const at = text.toLowerCase().indexOf(needle)
+  const at = nthOffset(text, needle, nth)
   if (at === -1) return
   const range = document.createRange()
-  range.setStart(node, Math.min(at, text.length))
-  range.setEnd(node, Math.min(at + needle.length, text.length))
+  range.setStart(node, at)
+  range.setEnd(node, at + needle.length)
   const match = range.getBoundingClientRect()
   const view = scroller.getBoundingClientRect()
   if (match.top >= view.top && match.bottom <= view.bottom) return
@@ -419,14 +476,9 @@ export function StructuredMessageEditor({
 
   const [query, setQuery] = useState("")
   const [cursor, setCursor] = useState(0)
-  const needle = query.trim().toLowerCase()
+  const needle = fold(query.trim())
   const matches = useMemo(
-    () =>
-      needle ?
-        items.flatMap((item, index) =>
-          searchText(item).includes(needle) ? [index] : [],
-        )
-      : [],
+    () => (needle ? findMatches(items, needle) : []),
     [items, needle],
   )
   const matchIndex =
@@ -436,14 +488,14 @@ export function StructuredMessageEditor({
   // Jump to a match's row, then, once it renders, to the matching text in it.
   const revealFrame = useRef(0)
   useEffect(() => () => cancelAnimationFrame(revealFrame.current), [])
-  const jumpTo = (index: number, find: string) => {
+  const jumpTo = ({ index, nth }: FindMatch, find: string) => {
     virtualizer.scrollToIndex(index, { align: "start" })
     cancelAnimationFrame(revealFrame.current)
     let frames = 0
     const reveal = () => {
       const scroller = scrollRef.current
       const row = scroller?.querySelector(`[data-index="${index}"]`)
-      if (scroller && row) revealText(scroller, row, find)
+      if (scroller && row) revealText(scroller, row, { needle: find, nth })
       else if (++frames < REVEAL_FRAMES)
         revealFrame.current = requestAnimationFrame(reveal)
     }
@@ -489,7 +541,7 @@ export function StructuredMessageEditor({
   if (needle) {
     countText =
       matches.length > 0 ?
-        `${matchIndex + 1} of ${matches.length}`
+        `${matchIndex + 1} of ${matches.length}${matches.length === MAX_MATCHES ? "+" : ""}`
       : "No matches"
   }
 
@@ -552,7 +604,7 @@ export function StructuredMessageEditor({
             const item = items[row.index]
             let className = "intercept-message"
             if (row.index === items.length - 1) className += " is-last"
-            if (row.index === currentMatch) className += " is-match"
+            if (row.index === currentMatch?.index) className += " is-match"
             return (
               <div
                 key={row.key}

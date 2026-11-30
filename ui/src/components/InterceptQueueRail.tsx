@@ -150,14 +150,14 @@ export function InterceptQueueRail({
   const minute = Math.floor(now / 60_000) * 60_000
 
   // Long lists render a page at a time; nearing the end renders the next.
-  // The selected row always renders.
+  // A selected row beyond the page renders on its own after it, never the
+  // rows between.
   const [page, setPage] = useState({ view, count: PAGE_SIZE })
   const pageCount = page.view === view ? page.count : PAGE_SIZE
+  const shownCount = Math.min(items.length, pageCount)
+  const shown = items.slice(0, shownCount)
   const selectedIndex = items.findIndex((item) => item.id === selectedId)
-  const shownCount = Math.min(
-    items.length,
-    Math.max(pageCount, selectedIndex + 1),
-  )
+  if (selectedIndex >= shownCount) shown.push(items[selectedIndex])
   const hasMore = shownCount < items.length
   const listRef = useRef<HTMLDivElement>(null)
   const moreRef = useRef<HTMLDivElement>(null)
@@ -214,7 +214,7 @@ export function InterceptQueueRail({
             <Text type="supporting">{emptyText}</Text>
           </div>
         : <List density="compact" hasDividers>
-            {items.slice(0, shownCount).map((item) => (
+            {shown.map((item) => (
               <QueueRow
                 key={item.id}
                 item={item}
@@ -229,7 +229,7 @@ export function InterceptQueueRail({
         {hasMore ?
           <div ref={moreRef} className="intercept-rail-more">
             <Text type="supporting">
-              Showing {shownCount} of {items.length}
+              Showing {shown.length} of {items.length}
             </Text>
           </div>
         : null}
