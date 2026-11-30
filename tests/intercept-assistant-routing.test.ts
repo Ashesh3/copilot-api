@@ -246,6 +246,8 @@ function respondInTurn(replies: Array<string>): Array<string> {
   globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
     const body = recordCall(input, init)
     prompts.push(JSON.stringify(body.input))
+    // Each attempt re-lists the test model the previous call's refresh dropped.
+    listModel()
     return Promise.resolve(responsesReply(body.model, replies.shift() ?? ""))
   }) as typeof fetch
   return prompts
@@ -807,19 +809,15 @@ test("a response change the operator accepted is not sent again with the next re
 })
 
 test("message types limit what the model sees and may insert", async () => {
-  state.models = {
-    object: "list",
-    data: [withEndpoints("responses-model", ["/responses"])],
-  }
-  const prompts = respondInTurn([
-    JSON.stringify({
-      summary: "adds a system rule",
-      operations: [
-        { op: "insert_after", afterId: null, kind: "system", content: "x" },
-      ],
-    }),
-  ])
-
+  listModel()
+  const badReply = JSON.stringify({
+    summary: "adds a system rule",
+    operations: [
+      { op: "insert_after", afterId: null, kind: "system", content: "x" },
+    ],
+  })
+  // Initial attempt + 3 correction retries all return the same invalid op.
+  const prompts = respondInTurn([badReply, badReply, badReply, badReply])
   const failure = await runInterceptAssistant({
     item: conversation([
       { role: "system", content: "secret system rules" },
@@ -831,8 +829,10 @@ test("message types limit what the model sees and may insert", async () => {
     (error: unknown) => error,
   )
 
+  expect(prompts).toHaveLength(4)
   expect(prompts[0]).not.toContain("secret system rules")
   expect(prompts[0]).toContain("hello")
+  expect(prompts[1]).toContain("may only insert user items")
   expect(String(failure)).toContain("may only insert user items")
   // The operator sees what the model actually answered.
   expect(String(failure)).toContain("Model reply:")

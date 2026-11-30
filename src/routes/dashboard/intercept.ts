@@ -2,13 +2,11 @@ import type { Context } from "hono"
 
 import { z } from "zod"
 
-import {
-  AssistantDiffError,
-  assistantDiffOpSchema,
-} from "~/lib/intercept/assistant"
+import { AssistantDiffError } from "~/lib/intercept/assistant"
 import { listAssistantModels } from "~/lib/intercept/assistant-model"
 import {
   ASSISTANT_RESPONSE_CONTRACT,
+  assistantDiffOpSchema,
   DEFAULT_ASSISTANT_SYSTEM_PROMPT,
 } from "~/lib/intercept/assistant-prompt"
 import { CanonicalEditError } from "~/lib/intercept/canonical"

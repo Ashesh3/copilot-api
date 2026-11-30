@@ -464,23 +464,23 @@ test("fine selection rejects a generic insertion or replacement that becomes an 
   for (const replace of [false, true]) {
     const item = heldPlainResult()
     const id = item.canonical.items[0].id
-    replies.push(
-      JSON.stringify({
-        summary: "Changed result.",
-        operations:
-          replace ?
-            [{ op: "replace", id, content: '{"answer":"new"}' }]
-          : [
-              {
-                op: "insert_after",
-                afterId: id,
-                kind: "tool_result",
-                toolCallId: "result-2",
-                content: '{"answer":"new"}',
-              },
-            ],
-      }),
-    )
+    const reply = JSON.stringify({
+      summary: "Changed result.",
+      operations:
+        replace ?
+          [{ op: "replace", id, content: '{"answer":"new"}' }]
+        : [
+            {
+              op: "insert_after",
+              afterId: id,
+              kind: "tool_result",
+              toolCallId: "result-2",
+              content: '{"answer":"new"}',
+            },
+          ],
+    })
+    // The first attempt and every correction retry repeat the same mistake.
+    replies.push(reply, reply, reply, reply)
     listModel()
     const error = await runInterceptAssistant({
       item,
@@ -512,6 +512,172 @@ test("fine selection still permits a genuinely plain generic result insertion", 
   })
   expect(suggestion.previewCanonical?.items).toHaveLength(2)
   expect(suggestion.previewBody).toContain("another plain result")
+})
+
+test("an ambiguous edit is sent back to the model, which corrects it", async () => {
+  const body = JSON.stringify({
+    model: "client-model",
+    messages: [{ role: "user", content: "first foo and second foo" }],
+  })
+  const canonical = parseCanonicalView({
+    path: "/messages",
+    phase: "request",
+    body,
+  })
+  const id = canonical.items.find((entry) => entry.kind === "user")?.id
+  replies.push(
+    JSON.stringify({
+      summary: "Ambiguous.",
+      operations: [{ op: "edit", id, find: "foo", replace: "bar" }],
+    }),
+    JSON.stringify({
+      summary: "Unique.",
+      operations: [{ op: "edit", id, find: "first foo", replace: "first bar" }],
+    }),
+  )
+  const suggestion = await runInterceptAssistant({
+    item: {
+      ...held(),
+      path: "/messages",
+      originalBody: body,
+      currentBody: body,
+      canonical,
+    },
+    config: config(["user"]),
+  })
+
+  expect(prompts).toHaveLength(2)
+  // The retry carries the rejected reply and why it was rejected.
+  expect(prompts[1]).toContain("found more than once")
+  expect(prompts[1]).toContain("Ambiguous.")
+  expect(suggestion.summary).toBe("Unique.")
+  expect(suggestion.previewBody).toContain("first bar and second foo")
+})
+
+function editCall(summary: string, find: string, replace: string): string {
+  return JSON.stringify({
+    summary,
+    operations: [{ op: "edit", id: "in-0", find, replace }],
+  })
+}
+
+test("a reply that cannot be written back is corrected; only the latest rejection is replayed", async () => {
+  replies.push(
+    // Valid JSON arguments, but a native web call keeps its `type`.
+    editCall("Retyped.", '"type": "search"', '"type": "open_page"'),
+    editCall("Missing.", "not in the call", "x"),
+    editCall("Fixed.", "native-query-only", "native-query-fixed"),
+  )
+  const suggestion = await runInterceptAssistant({
+    item: held(),
+    config: config(["web_search_call"]),
+  })
+
+  expect(prompts).toHaveLength(3)
+  expect(prompts[1]).toContain("structure and value types must be preserved")
+  expect(prompts[1]).toContain("Retyped.")
+  expect(prompts[1]).toContain("include every operation you still intend")
+  expect(prompts[2]).toContain("Missing.")
+  expect(prompts[2]).not.toContain("Retyped.")
+  expect(suggestion.summary).toBe("Fixed.")
+  expect(suggestion.previewBody).toContain("native-query-fixed")
+})
+
+test("no correction is requested once the run is aborted", async () => {
+  const controller = new AbortController()
+  const serve = globalThis.fetch
+  globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+    const response = await serve(...args)
+    controller.abort()
+    return response
+  }) as typeof fetch
+  replies.push("not json", '{"summary":"Late.","operations":[]}')
+  const error = await runInterceptAssistant({
+    item: held(),
+    config: config(["web_search_call"]),
+    signal: controller.signal,
+  }).catch((failure: unknown) => failure)
+
+  expect(error).toBeInstanceOf(Error)
+  expect(prompts).toHaveLength(1)
+})
+
+test("only the reused change that no longer writes back is reviewed again", async () => {
+  const cache = new AssistantSessionCache()
+  const later = held()
+  const selection = config(["web_search_call", "tool_call"])
+  // The same turn before the search results arrived: no result item yet.
+  const body = JSON.stringify({
+    model: "client-model",
+    input: [
+      {
+        type: "web_search_call",
+        id: "ws_types",
+        status: "completed",
+        action: { type: "search", query: "native-query-only" },
+      },
+      {
+        type: "function_call",
+        id: "fc_types",
+        call_id: "call_types",
+        name: "read_plain",
+        arguments: '{"path":"function-only"}',
+      },
+    ],
+  })
+  const earlier = {
+    ...later,
+    originalBody: body,
+    currentBody: body,
+    canonical: parseCanonicalView({
+      path: "/responses",
+      phase: "request",
+      body,
+    }),
+  }
+  const call = earlier.canonical.items[1].id
+  const redact = { op: "edit", id: call, find: "only", replace: "redacted" }
+  replies.push(
+    JSON.stringify({
+      summary: "Dropped the search, redacted the path.",
+      operations: [{ op: "delete", id: "in-0" }, redact],
+    }),
+  )
+  await runInterceptAssistant({ item: earlier, config: selection, cache })
+
+  // Deleting the call now also drops its unselected result, so only that
+  // cached deletion is stale: the model sees the call again, and the
+  // function call's redaction is still reused.
+  const second = await runInterceptAssistant({
+    item: later,
+    config: selection,
+    cache,
+  })
+  expect(prompts).toHaveLength(2)
+  expect(prompts[1]).toContain("native-query-only")
+  expect(prompts[1]).not.toContain("function-only")
+  expect(second.reusedItemCount).toBe(1)
+  expect(second.previewBody).toContain("function-redacted")
+  expect(second.previewBody).toContain("native-query-only")
+})
+
+test("a long rejected reply is replayed whole for its correction", async () => {
+  replies.push(
+    JSON.stringify({
+      summary: "Long.",
+      operations: [
+        { op: "delete", id: "in-0", reason: "x".repeat(20_000) },
+        { op: "delete", id: "in-9", reason: "tail-marker" },
+      ],
+    }),
+  )
+  await runInterceptAssistant({
+    item: held(),
+    config: config(["web_search_call"]),
+  })
+  expect(prompts).toHaveLength(2)
+  expect(prompts[1]).toContain("Unknown item id in-9")
+  expect(prompts[1]).toContain("tail-marker")
 })
 
 function documentPrompt(content: Array<unknown>): string {

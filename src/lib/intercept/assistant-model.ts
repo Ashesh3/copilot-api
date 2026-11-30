@@ -80,17 +80,27 @@ interface AssistantRoute {
 
 type AssistantRedirect = (request: ModelRedirectRequest) => ModelRedirectResult
 
-function assistantPayload(
-  model: string,
-  system: string,
-  user: string,
-): ChatCompletionsPayload {
+export interface AssistantTurn {
+  role: "assistant" | "user"
+  content: string
+}
+
+function assistantPayload(options: {
+  model: string
+  system: string
+  user: string
+  history?: ReadonlyArray<AssistantTurn>
+}): ChatCompletionsPayload {
   return {
-    model,
+    model: options.model,
     stream: false,
     messages: [
-      { role: "system", content: system },
-      { role: "user", content: user },
+      { role: "system", content: options.system },
+      { role: "user", content: options.user },
+      ...(options.history ?? []).map((turn) => ({
+        role: turn.role,
+        content: turn.content,
+      })),
     ],
   }
 }
@@ -210,7 +220,7 @@ function isAssistantModelAvailable(
 ): boolean {
   const { model } = resolveAssistantRoute(id, undefined, redirect)
   if (customChatReference(model)) return true
-  const payload = assistantPayload(model, "", "")
+  const payload = assistantPayload({ model, system: "", user: "" })
   return servingModelRows(model).some(
     (row) => assistantEndpoint(payload, row) !== undefined,
   )
@@ -375,13 +385,17 @@ export async function invokeAssistantModel(options: {
   model: string
   system: string
   user: string
+  history?: ReadonlyArray<AssistantTurn>
   effort?: ReasoningEffort
   signal?: AbortSignal
 }): Promise<{ model: string; content: string }> {
   const { effort, signal } = options
-  const payload = assistantPayload(options.model, options.system, options.user)
-  // A separate request: the held request's account, fallback, telemetry and
-  // response headers stay untouched, and its own traffic is never intercepted.
+  const payload = assistantPayload({
+    model: options.model,
+    system: options.system,
+    user: options.user,
+    history: options.history,
+  })
   // Model IDs, redirects and configured model fallbacks resolve as on the
   // Chat Completions route.
   return await runAsIndependentRequest(
