@@ -258,8 +258,11 @@ request that declares no tools.
 The state is written and read under one 4 MiB limit. A result too large for it
 keeps its beginning and a truncation note, so the call still replays; Messages
 may then drop the thinking that followed the full result in that turn.
-A `web_search_call` without this state keeps its previous text handling, and
-native Responses drops the state with other output ciphertext.
+A `web_search_call` without this state keeps its previous text handling.
+Native Responses restores the state as the `function_call` and
+`function_call_output` the loop sent, and writes the same state while
+Intercept is on, when the gateway runs hosted `web_search` itself so each
+search is a separate upstream round.
 
 Developer and system input messages that precede the model's first answer
 form the Messages `system` prompt. Codex adds developer messages later in a

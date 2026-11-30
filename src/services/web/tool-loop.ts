@@ -18,6 +18,7 @@ import {
   modelAllowsHostedWebSearch,
   modelAllowsWebTools,
 } from "./model-capabilities"
+import { completeReplayedBufferedRequest } from "./replayed-search-stream"
 import { prepareManagedWebTools, webToolError } from "./tool-context"
 import { executeManagedWebCall } from "./tool-executor"
 import {
@@ -55,6 +56,12 @@ export interface ManagedWebRequest {
   signal?: AbortSignal
   disabled?: boolean
   nativeResponses?: boolean
+  /**
+   * Answer hosted search in the gateway for a native Responses client, which
+   * keeps each answer as a replayable `web_search_call`. Used while Intercept
+   * holds upstream traffic, so every search is its own held round.
+   */
+  replayableSearch?: boolean
   accountId?: number
   /**
    * Receives every buffered round the loop answers privately, in order. The
@@ -110,11 +117,13 @@ export async function completeWebCalls(
   const owned = calls.filter(
     (call) => !call.clientOwned && prepared.managed.has(call.name),
   )
-  assertNoClientWebCalls(
-    response,
-    options.protocol,
-    new Set(owned.map((call) => call.id)),
-  )
+  // Only replayed searches survive a client-tool handoff in the client's history.
+  if (!prepared.replayable)
+    assertNoClientWebCalls(
+      response,
+      options.protocol,
+      new Set(owned.map((call) => call.id)),
+    )
   const completed: Array<CompletedWebCall> = []
   for (const call of owned) {
     options.signal?.throwIfAborted()
@@ -170,6 +179,7 @@ export async function runManagedWebRequest(
       options.disabled
       || !modelAllowsWebTools(options.payload.model, options.accountId),
     hostedDefault: shouldUseHostedDefault(options),
+    replayableSearch: options.replayableSearch,
   })
   if (prepared.managed.size === 0)
     return await options.send(prepared.payload, prepared.managed, () => {})
@@ -187,6 +197,12 @@ export async function runManagedWebRequest(
     })
   if (usesDroidCarriers(prepared))
     return await completeDroidBufferedRequest(options, prepared, {
+      first: response,
+      dispatch,
+      observedUsage,
+    })
+  if (prepared.replayable)
+    return await completeReplayedBufferedRequest(options, prepared, {
       first: response,
       dispatch,
       observedUsage,

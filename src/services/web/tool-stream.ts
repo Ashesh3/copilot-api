@@ -9,6 +9,7 @@ import type { ManagedWebUsage } from "./tool-usage"
 
 import { lastRoundContextUsage, servesResponsesClient } from "./context-usage"
 import { finishDroidStreamRound, usesDroidCarriers } from "./droid-web-stream"
+import { finishReplayedStreamRound } from "./replayed-search-stream"
 import { isRecord, webToolError } from "./tool-context"
 import {
   checkWebContinuationLimit,
@@ -50,9 +51,11 @@ export async function* streamManagedWebRequest(
   }
   let usage: Record<string, unknown> | undefined
   const allOutput: Array<Record<string, unknown>> = []
-  // Droid replays carriers, so its rounds may hand off to client tools.
+  // Droid replays carriers and Codex replayed searches, so their rounds may
+  // hand off to client tools.
   const carriers = usesDroidCarriers(prepared)
-  const finish = carriers ? finishDroidStreamRound : finishStreamRound
+  const replayed = prepared.replayable === true
+  const finish = roundFinisher(prepared)
   const responsesClient = servesResponsesClient(prepared)
   for (let round = 0; round < MAX_MANAGED_WEB_ROUNDS; round++) {
     position.usage = usage
@@ -67,7 +70,7 @@ export async function* streamManagedWebRequest(
       round,
       position,
       observedUsage,
-      carriers,
+      carriers: carriers || replayed,
       // Droid and Codex size their context by the last round's input.
       lastRoundContext: carriers || (round > 0 && responsesClient),
     })
@@ -91,6 +94,12 @@ export async function* streamManagedWebRequest(
     "web_tool_limit_exceeded",
     "Web tool continuation limit exceeded.",
   )
+}
+
+function roundFinisher(prepared: PreparedManagedWebTools) {
+  if (usesDroidCarriers(prepared)) return finishDroidStreamRound
+  if (prepared.replayable) return finishReplayedStreamRound
+  return finishStreamRound
 }
 
 /** Answer a round's managed calls privately; return the continuation stream. */
@@ -638,11 +647,13 @@ class RoundState {
     }
   }
 
-  *pendingEvents(): Generator<WebEvent> {
+  *pendingEvents(
+    replacements?: ReadonlyMap<number, Record<string, unknown>>,
+  ): Generator<WebEvent> {
     if (this.protocol === "messages") {
       yield* this.pendingMessages()
     } else if (this.protocol === "responses") {
-      yield* this.pendingResponses()
+      yield* this.pendingResponses(replacements)
     } else {
       const tools = [...this.tools.entries()]
         .filter(
@@ -700,13 +711,22 @@ class RoundState {
         this.outputIndices.get(event.item_id)
       : undefined
   }
-  private *pendingResponses(): Generator<WebEvent> {
+  /** Held events, with answered calls dropped or replaced at their index. */
+  private *pendingResponses(
+    replacements?: ReadonlyMap<number, Record<string, unknown>>,
+  ): Generator<WebEvent> {
     for (const event of this.heldResponseEvents) {
       const index = this.responseEventIndex(event)
       if (index === undefined) continue
+      const replacement = replacements?.get(index)
+      if (replacement) {
+        if (event.type === "response.output_item.done")
+          yield* replacedItemEvents(index, replacement)
+        continue
+      }
       if (this.toolIndices.has(index)) continue
       const removed = [...this.toolIndices].filter(
-        (owned) => owned < index,
+        (owned) => owned < index && !replacements?.has(owned),
       ).length
       yield eventFor(String(event.type), {
         ...event,
@@ -772,6 +792,18 @@ class RoundState {
       yield { data: "[DONE]" }
     }
   }
+}
+
+/** A replaced item streams as its own completed item at the same index. */
+function* replacedItemEvents(
+  index: number,
+  item: Record<string, unknown>,
+): Generator<WebEvent> {
+  yield eventFor("response.output_item.added", {
+    output_index: index,
+    item: { id: item.id, type: item.type, status: "in_progress" },
+  })
+  yield eventFor("response.output_item.done", { output_index: index, item })
 }
 
 function appendToolFields(

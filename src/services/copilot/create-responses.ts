@@ -7,7 +7,10 @@ import type { RetryBudget } from "~/services/copilot/transport-retry"
 import { getSelectedRoutedAccountId, routedFetch } from "~/lib/account-router"
 import { getReasoningEffortForModel } from "~/lib/config"
 import { HTTPError } from "~/lib/error"
-import { interceptLogicalSend } from "~/lib/intercept/upstream"
+import {
+  interceptLogicalSend,
+  interceptsUpstream,
+} from "~/lib/intercept/upstream"
 import {
   getModelReasoningConfig,
   usesImplicitReasoningDefault,
@@ -581,6 +584,9 @@ export const createResponses = async (
   return (await runManagedWebRequest({
     protocol: "responses",
     nativeResponses: options.nativeResponses,
+    // Copilot runs hosted search inside one upstream call, out of Intercept's
+    // reach; while Intercept is on, the gateway runs each search as a round.
+    replayableSearch: options.nativeResponses === true && interceptsUpstream(),
     payload,
     disabled: options.compaction || isResponsesCompactionRequest(payload),
     accountId: pinnedOptions.routedAccountPin.accountId,

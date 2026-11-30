@@ -168,6 +168,13 @@ parse, or cache them, and has no local-fetch fallback.**
   so later turns lose the search results and the reasoning that followed them.
   Hosted `web_search` offered without client tools runs through the gateway
   there, instead of reaching the client as a function call it cannot run.
+- While Intercept is on, native Responses requests get the same treatment:
+  hosted `web_search`, declared by the client or added by default, becomes a
+  gateway-run `web_search` function, so each search is its own upstream round
+  that Intercept can hold. The client sees a replayable `web_search_call` per
+  search, and rounds after a search may still hand off to client tools.
+  Native Responses restores replayed state from either route as the
+  `function_call` and `function_call_output` the model saw.
 - Factory Droid's own `WebSearch` and `FetchUrl` tools run through the gateway
   in the same way, with visible narration and a replayable carrier; see
   [Factory Droid](#factory-droid).
@@ -895,6 +902,15 @@ a WebSocket (`/dashboard/api/intercept/ws`, admin session and admin origin
 required, so set `COPILOT_ADMIN_ORIGIN` behind a proxy) and polls while it is
 disconnected. A reverse proxy must pass WebSocket upgrades for that path; the
 nginx public-domain template has a location for it.
+
+Copilot runs a native Responses request's hosted `web_search` inside that one
+upstream call, so its searches and the pages it opens never pass through the
+gateway. While Intercept is on, the gateway runs those searches itself instead
+(see [GitHub-hosted web search](#github-hosted-web-search-and-page-reading)):
+the response carrying the model's search call (its query or URL), the
+GitHub-hosted page read for a URL, and the next request carrying the result
+are each held separately, so the search and the text the model reads can be
+edited before it answers. Each search adds an upstream round trip.
 
 AI Assist sends a selected model a system prompt, the operator's user message,
 and a structured view of the held item: message text, tool calls, and tool

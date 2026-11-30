@@ -53,6 +53,7 @@ import {
   createRetryBudget,
 } from "~/services/copilot/transport-retry"
 import { adoptManagedWebSearchTool } from "~/services/web/tool-context"
+import { readManagedWebSearchReplay } from "~/services/web/web-search-replay"
 
 import type { ResponsesAttachmentCache } from "./attachment-cache"
 
@@ -94,7 +95,6 @@ import {
   declareReplayedWebSearchTools,
   ManagedWebSearchHistory,
   managedWebSearchCalls,
-  readManagedWebSearchReplay,
 } from "./messages-web-search"
 import { omitOptionalResponsesWebSearch } from "./optional-web-search"
 import { associateResponsesFunctionCalls } from "./tool-call-association"

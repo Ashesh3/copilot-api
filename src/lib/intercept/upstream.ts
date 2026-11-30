@@ -154,6 +154,11 @@ async function bodyToSend(
   return { body: outcome.body, snapshot: outcome.requestSnapshot }
 }
 
+/** Whether upstream sends made now can be held by Intercept. */
+export function interceptsUpstream(): boolean {
+  return !isInterceptBypassed() && interceptEngine.isEnabled()
+}
+
 /**
  * Hold, pass through, or replay one upstream request, send it, and hold its
  * response unless an enclosing `interceptLogicalSend` owns the response.
