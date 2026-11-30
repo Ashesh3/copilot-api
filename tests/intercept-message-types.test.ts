@@ -464,23 +464,23 @@ test("fine selection rejects a generic insertion or replacement that becomes an 
   for (const replace of [false, true]) {
     const item = heldPlainResult()
     const id = item.canonical.items[0].id
-    replies.push(
-      JSON.stringify({
-        summary: "Changed result.",
-        operations:
-          replace ?
-            [{ op: "replace", id, content: '{"answer":"new"}' }]
-          : [
-              {
-                op: "insert_after",
-                afterId: id,
-                kind: "tool_result",
-                toolCallId: "result-2",
-                content: '{"answer":"new"}',
-              },
-            ],
-      }),
-    )
+    const reply = JSON.stringify({
+      summary: "Changed result.",
+      operations:
+        replace ?
+          [{ op: "replace", id, content: '{"answer":"new"}' }]
+        : [
+            {
+              op: "insert_after",
+              afterId: id,
+              kind: "tool_result",
+              toolCallId: "result-2",
+              content: '{"answer":"new"}',
+            },
+          ],
+    })
+    // The first attempt and every correction retry repeat the same mistake.
+    replies.push(reply, reply, reply, reply)
     listModel()
     const error = await runInterceptAssistant({
       item,
@@ -512,6 +512,46 @@ test("fine selection still permits a genuinely plain generic result insertion", 
   })
   expect(suggestion.previewCanonical?.items).toHaveLength(2)
   expect(suggestion.previewBody).toContain("another plain result")
+})
+
+test("an ambiguous edit is sent back to the model, which corrects it", async () => {
+  const body = JSON.stringify({
+    model: "client-model",
+    messages: [{ role: "user", content: "first foo and second foo" }],
+  })
+  const canonical = parseCanonicalView({
+    path: "/messages",
+    phase: "request",
+    body,
+  })
+  const id = canonical.items.find((entry) => entry.kind === "user")?.id
+  replies.push(
+    JSON.stringify({
+      summary: "Ambiguous.",
+      operations: [{ op: "edit", id, find: "foo", replace: "bar" }],
+    }),
+    JSON.stringify({
+      summary: "Unique.",
+      operations: [{ op: "edit", id, find: "first foo", replace: "first bar" }],
+    }),
+  )
+  const suggestion = await runInterceptAssistant({
+    item: {
+      ...held(),
+      path: "/messages",
+      originalBody: body,
+      currentBody: body,
+      canonical,
+    },
+    config: config(["user"]),
+  })
+
+  expect(prompts).toHaveLength(2)
+  // The retry carries the rejected reply and why it was rejected.
+  expect(prompts[1]).toContain("found more than once")
+  expect(prompts[1]).toContain("Ambiguous.")
+  expect(suggestion.summary).toBe("Unique.")
+  expect(suggestion.previewBody).toContain("first bar and second foo")
 })
 
 function documentPrompt(content: Array<unknown>): string {

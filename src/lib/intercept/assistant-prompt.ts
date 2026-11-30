@@ -1,3 +1,5 @@
+import { z } from "zod"
+
 /**
  * The operator-editable part of the AI Assist system prompt: the assistant's
  * role and editing style. The response contract below is always appended, so
@@ -26,3 +28,87 @@ export const ASSISTANT_RESPONSE_CONTRACT = [
   '- An optional "reason" may follow any operation; omit it unless it adds information.',
   "- If nothing needs to change, return an empty operations array.",
 ].join("\n")
+
+const REPLY_EXCERPT_LENGTH = 600
+
+/** Formats a model reply error with a truncated excerpt for operators/logs. */
+export function formatBadReplyError(
+  errorMessage: string,
+  reply: string,
+): string {
+  const text = reply.trim()
+  const excerpt =
+    text.length > REPLY_EXCERPT_LENGTH ?
+      `${text.slice(0, REPLY_EXCERPT_LENGTH)}…`
+    : text
+  return `${errorMessage}\nModel reply: ${excerpt || "(empty)"}`
+}
+
+/** Follow-up prompt telling the model why its previous diff could not be applied. */
+export function buildCorrectionFeedback(errorMessage: string): string {
+  return [
+    `Your previous reply could not be applied: ${errorMessage}`,
+    "Fix this mistake and return ONLY the corrected compact JSON object matching the required format (no prose, no code fences).",
+    "Remember: for `edit` ops, `find` must match a unique substring in that item (include more surrounding context if it appeared more than once). For native web tool calls/results, preserve existing JSON object keys and `type` fields.",
+  ].join("\n")
+}
+
+const EDITABLE_KINDS = [
+  "system",
+  "developer",
+  "user",
+  "assistant",
+  "tool_call",
+  "tool_result",
+  "thinking",
+] as const
+
+const reasonSchema = z.string().optional()
+
+/** One diff operation, from the assistant or submitted by the operator. */
+export const assistantDiffOpSchema = z.discriminatedUnion("op", [
+  z.object({
+    op: z.literal("edit"),
+    id: z.string().min(1),
+    find: z.string().min(1),
+    replace: z.string(),
+    reason: reasonSchema,
+  }),
+  z
+    .object({
+      op: z.literal("replace"),
+      id: z.string().min(1),
+      content: z.string().optional(),
+      toolName: z.string().min(1).optional(),
+      toolArguments: z.string().optional(),
+      reason: reasonSchema,
+    })
+    .refine(
+      (op) =>
+        op.content !== undefined
+        || op.toolName !== undefined
+        || op.toolArguments !== undefined,
+      { message: "replace must set content, toolName, or toolArguments" },
+    ),
+  z.object({
+    op: z.literal("delete"),
+    id: z.string().min(1),
+    reason: reasonSchema,
+  }),
+  z.object({
+    op: z.literal("insert_after"),
+    afterId: z.string().min(1).nullable(),
+    kind: z.enum(EDITABLE_KINDS),
+    content: z.string().default(""),
+    toolName: z.string().min(1).optional(),
+    toolCallId: z.string().min(1).optional(),
+    toolArguments: z.string().optional(),
+    reason: reasonSchema,
+  }),
+])
+
+/** One model reply's operations; a suggestion may also carry reused ones. */
+export const assistantReplySchema = z.object({
+  summary: z.string().optional(),
+  operations: z.array(assistantDiffOpSchema).max(200),
+})

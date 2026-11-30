@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto"
-import { z } from "zod"
 
 import type {
   AssistantDiffOp,
@@ -16,14 +15,18 @@ import {
   itemCacheKeys,
   START_KEY,
 } from "./assistant-cache"
-import { invokeAssistantModel } from "./assistant-model"
+import { type AssistantTurn, invokeAssistantModel } from "./assistant-model"
 import {
   ASSISTANT_RESPONSE_CONTRACT,
+  assistantReplySchema,
+  buildCorrectionFeedback,
   DEFAULT_ASSISTANT_SYSTEM_PROMPT,
+  formatBadReplyError,
 } from "./assistant-prompt"
 import {
   applyCanonicalDiffOps,
   applyTextEdit,
+  CanonicalEditError,
   editableText,
   parseCanonicalView,
   serializeCanonicalItemsToBody,
@@ -243,66 +246,6 @@ export function resolveAssistantInstruction(
 }
 
 // --- Operations -------------------------------------------------------------
-
-const EDITABLE_KINDS = [
-  "system",
-  "developer",
-  "user",
-  "assistant",
-  "tool_call",
-  "tool_result",
-  "thinking",
-] as const
-
-const reasonSchema = z.string().optional()
-
-/** One diff operation, from the assistant or submitted by the operator. */
-export const assistantDiffOpSchema = z.discriminatedUnion("op", [
-  z.object({
-    op: z.literal("edit"),
-    id: z.string().min(1),
-    find: z.string().min(1),
-    replace: z.string(),
-    reason: reasonSchema,
-  }),
-  z
-    .object({
-      op: z.literal("replace"),
-      id: z.string().min(1),
-      content: z.string().optional(),
-      toolName: z.string().min(1).optional(),
-      toolArguments: z.string().optional(),
-      reason: reasonSchema,
-    })
-    .refine(
-      (op) =>
-        op.content !== undefined
-        || op.toolName !== undefined
-        || op.toolArguments !== undefined,
-      { message: "replace must set content, toolName, or toolArguments" },
-    ),
-  z.object({
-    op: z.literal("delete"),
-    id: z.string().min(1),
-    reason: reasonSchema,
-  }),
-  z.object({
-    op: z.literal("insert_after"),
-    afterId: z.string().min(1).nullable(),
-    kind: z.enum(EDITABLE_KINDS),
-    content: z.string().default(""),
-    toolName: z.string().min(1).optional(),
-    toolCallId: z.string().min(1).optional(),
-    toolArguments: z.string().optional(),
-    reason: reasonSchema,
-  }),
-])
-
-/** One model reply's operations; a suggestion may also carry reused ones. */
-const assistantReplySchema = z.object({
-  summary: z.string().optional(),
-  operations: z.array(assistantDiffOpSchema).max(200),
-})
 
 function isJsonText(text: string): boolean {
   try {
@@ -698,31 +641,28 @@ export function validateAssistantMessageTypeOperations(
   }
 }
 
-const REPLY_EXCERPT_LENGTH = 600
-
-/** What was wrong with a reply, with the reply, for the operator and the log. */
-function describeBadReply(error: AssistantDiffError, reply: string): Error {
-  const text = reply.trim()
-  const excerpt =
-    text.length > REPLY_EXCERPT_LENGTH ?
-      `${text.slice(0, REPLY_EXCERPT_LENGTH)}…`
-    : text
-  return new AssistantDiffError(
-    `${error.message}\nModel reply: ${excerpt || "(empty)"}`,
-  )
-}
-
+const MAX_CORRECTION_RETRIES = 3
 interface ModelAnswer {
   model: string
   summary: string
   operations: Array<AssistantDiffOp>
+  /** Combined reused + new operations validated and previewed. */
+  combined: Array<AssistantDiffOp>
+  written: {
+    previewBody: string | null
+    previewCanonical: CanonicalView | null
+  }
   /** Ids of the items the model was shown and may have changed. */
   shown: ReadonlyArray<string>
   /** Ids of the read-only context items the model was shown. */
   shownContext: ReadonlyArray<string>
 }
 
-/** Ask the model about `plan.fresh`; its operations, checked against the item. */
+/**
+ * Ask the model about `plan.fresh`; validate operations and write-back.
+ * On a recoverable reply/validation/serialization error, feed the error back
+ * to the model up to MAX_CORRECTION_RETRIES times so it can self-correct.
+ */
 async function askModel(
   options: RunInterceptAssistantOptions,
   plan: AssistantPlan,
@@ -736,31 +676,57 @@ async function askModel(
     context: plan.context,
     notes: planNotes(plan, config),
   })
-  const reply = await invokeAssistantModel({
-    model: runModel(options),
-    system: prompt.system,
-    user: prompt.user,
-    effort:
-      config.reasoningEffort === "default" ? undefined : config.reasoningEffort,
-    signal: options.signal,
-  })
-  try {
-    const { summary, operations } = parseAssistantDiffResponse(reply.content)
-    checkInsertKinds(operations, selectedAssistantInsertionKinds(config))
-    validateDiffOps(item.canonical.items, operations, prompt.targets)
-    return {
-      model: reply.model,
-      summary,
-      operations,
-      shown: [...prompt.targets.keys()],
-      shownContext: prompt.shownContext,
+  const history: Array<AssistantTurn> = []
+  const effort =
+    config.reasoningEffort === "default" ? undefined : config.reasoningEffort
+
+  for (let attempt = 0; attempt <= MAX_CORRECTION_RETRIES; attempt += 1) {
+    const reply = await invokeAssistantModel({
+      model: runModel(options),
+      system: prompt.system,
+      user: prompt.user,
+      history,
+      effort,
+      signal: options.signal,
+    })
+    try {
+      const { summary, operations } = parseAssistantDiffResponse(reply.content)
+      checkInsertKinds(operations, selectedAssistantInsertionKinds(config))
+      validateDiffOps(item.canonical.items, operations, prompt.targets)
+      const combined = [...plan.reused, ...operations]
+      validateDiffOps(item.canonical.items, combined)
+      validateAssistantMessageTypeOperations(
+        item.canonical.items,
+        combined,
+        config,
+      )
+      const written = previewAssistantChanges(item, combined, config)
+      return {
+        model: reply.model,
+        summary,
+        operations,
+        combined,
+        written,
+        shown: [...prompt.targets.keys()],
+        shownContext: prompt.shownContext,
+      }
+    } catch (error) {
+      const recoverable =
+        error instanceof AssistantDiffError
+        || error instanceof CanonicalEditError
+      if (!recoverable) throw error
+      if (attempt === MAX_CORRECTION_RETRIES || options.signal?.aborted) {
+        throw new AssistantDiffError(
+          formatBadReplyError(error.message, reply.content),
+        )
+      }
+      history.push(
+        { role: "assistant", content: reply.content || "(empty)" },
+        { role: "user", content: buildCorrectionFeedback(error.message) },
+      )
     }
-  } catch (error) {
-    if (error instanceof AssistantDiffError) {
-      throw describeBadReply(error, reply.content)
-    }
-    throw error
   }
+  throw new AssistantDiffError("AI Assist failed after maximum retries.")
 }
 
 /** Remember what the model decided for each item it was shown. */
@@ -886,22 +852,25 @@ export async function runInterceptAssistant(
       `Reused earlier results for ${plan.reusedItemCount} items`
     : "No items of the selected message types to review"
   let operations = plan.reused
+  let written: {
+    previewBody: string | null
+    previewCanonical: CanonicalView | null
+  }
   let answer: ModelAnswer | undefined
   if (plan.fresh.length > 0) {
     answer = await askModel(options, plan)
     model = answer.model
     summary = answer.summary
-    operations = [...plan.reused, ...answer.operations]
-    // Reused and new changes must apply together.
-    validateDiffOps(item.canonical.items, operations)
+    operations = answer.combined
+    written = answer.written
+  } else {
+    validateAssistantMessageTypeOperations(
+      item.canonical.items,
+      operations,
+      options.config,
+    )
+    written = previewAssistantChanges(item, operations, options.config)
   }
-  // Remembered only once the whole suggestion is known to write back.
-  validateAssistantMessageTypeOperations(
-    item.canonical.items,
-    operations,
-    options.config,
-  )
-  const written = previewAssistantChanges(item, operations, options.config)
   if (answer && cache && scope) {
     rememberAnswer(cache, {
       scope,
@@ -910,7 +879,6 @@ export async function runInterceptAssistant(
       items: item.canonical.items,
     })
   }
-
   return {
     id: randomUUID(),
     createdAt: new Date().toISOString(),
