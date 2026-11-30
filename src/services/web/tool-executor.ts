@@ -4,6 +4,7 @@ import {
   buildWebSearchQuery,
   executeWebSearch,
   getWebSearchToolOptions,
+  type WebSearchToolOptions,
 } from "~/services/copilot/mcp-web-search"
 
 import type { ManagedWebTool, WebToolsContext } from "./tool-context"
@@ -61,15 +62,21 @@ export async function executeManagedWebCall(
       text: JSON.stringify({ error: "invalid_tool_input" }),
       isError: true,
     }
+  // A hosted search the gateway runs in Copilot's place keeps what its
+  // declaration asked of Copilot; other routes search as they always have.
+  const declared =
+    tool.replacesHosted ? getWebSearchToolOptions(tool.source) : undefined
   const query = buildWebSearchQuery(
     JSON.stringify({
       ...input,
       ...tool.source,
       query: input.query,
     }),
+    undefined,
+    declared?.userLocation ? { userLocation: declared.userLocation } : {},
   )
   const text = await executeWebSearch(query, signal, {
-    limits: pageReadLimits(tool.source),
+    ...(declared ? { limits: pageReadLimits(tool.source, declared) } : {}),
   })
   return { text, isError: /^Web search (?:failed|error):/.test(text) }
 }
@@ -78,11 +85,13 @@ export async function executeManagedWebCall(
  * The declaration's own limits bind the pages a search may open: cached-only
  * access and allowed or blocked domains, as hosted search would apply them.
  */
-function pageReadLimits(source: Record<string, unknown>): PageReadLimits {
-  const domains = getWebSearchToolOptions(source)
+function pageReadLimits(
+  source: Record<string, unknown>,
+  declared: WebSearchToolOptions,
+): PageReadLimits {
   return {
     ...(source.external_web_access === false ? { liveAccess: false } : {}),
-    ...(domains.allowedDomains ? { allowed: domains.allowedDomains } : {}),
-    ...(domains.blockedDomains ? { blocked: domains.blockedDomains } : {}),
+    ...(declared.allowedDomains ? { allowed: declared.allowedDomains } : {}),
+    ...(declared.blockedDomains ? { blocked: declared.blockedDomains } : {}),
   }
 }

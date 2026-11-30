@@ -4,6 +4,8 @@ import type {
 } from "~/routes/messages/anthropic-types"
 import type { ResponseOutputWebSearchCall } from "~/services/copilot/create-responses"
 
+import { unreplayableEditError } from "~/lib/intercept/items"
+
 import type { ManagedToolResult } from "./tool-executor"
 import type { CompletedWebCall } from "./tool-output"
 
@@ -40,8 +42,8 @@ export interface ManagedWebSearchReplay {
   readonly signed?: true
   /**
    * On a round's last search: how many items the model returned after it in
-   * that round (text, client calls; reasoning not counted). A replay keeps
-   * them before the round's results.
+   * that round (reasoning, text, client calls). A replay keeps them before
+   * the round's results.
    */
   readonly after?: number
 }
@@ -278,28 +280,36 @@ function callInput(input: unknown): JsonRecord {
   }
 }
 
+/** A gateway search as the continuation sent it, or removed from it. */
+export type ApprovedWebCall = CompletedWebCall & {
+  /** The operator removed the call and its result before the model read them. */
+  readonly removed?: true
+}
+
 /**
  * A finished native Responses round with each answered function call
- * replaced, in place, by the replayable `web_search_call` the client keeps.
- * The last search records the items after it, so a replay keeps the round
- * whole before its results.
+ * replaced, in place, by the replayable `web_search_call` the client keeps,
+ * and each call the operator removed left out. The last search records the
+ * items after it, so a replay keeps the round whole before its results.
  */
 export function withReplayedSearches(
   response: JsonRecord,
-  completed: ReadonlyArray<CompletedWebCall>,
+  completed: ReadonlyArray<ApprovedWebCall>,
 ): JsonRecord {
-  const items = records(response.output)
-  const lastCall = completed.at(-1)?.call.id
+  const removed = new Set(
+    completed.filter((entry) => entry.removed).map(({ call }) => call.id),
+  )
+  const kept = completed.filter((entry) => !entry.removed)
+  const items = records(response.output).filter(
+    (item) => !isAnsweredCall(item) || !removed.has(String(item.call_id)),
+  )
+  const lastCall = kept.at(-1)?.call.id
   const output = items.map((item, position): JsonRecord => {
-    if (item.type !== "function_call" || item.namespace) return item
-    const index = completed.findIndex(({ call }) => call.id === item.call_id)
+    if (!isAnsweredCall(item)) return item
+    const index = kept.findIndex(({ call }) => call.id === item.call_id)
     if (index === -1) return item
-    const { call, result } = completed[index]
-    const after =
-      call.id === lastCall ?
-        items.slice(position + 1).filter((next) => next.type !== "reasoning")
-          .length
-      : 0
+    const { call, result } = kept[index]
+    const after = call.id === lastCall ? items.length - 1 - position : 0
     return {
       ...managedWebSearchCall(
         {
@@ -309,29 +319,56 @@ export function withReplayedSearches(
           input: callInput(call.input),
         },
         result,
-        { index, count: completed.length, ...(after > 0 ? { after } : {}) },
+        { index, count: kept.length, ...(after > 0 ? { after } : {}) },
       ),
     }
   })
   return { ...response, output, output_text: responseOutputText(output) }
 }
 
+function isAnsweredCall(item: JsonRecord): boolean {
+  return item.type === "function_call" && !item.namespace
+}
+
+/**
+ * A replay state recording that `after` items follow its search in the
+ * round, for a round whose items are known only once all are converted.
+ */
+export function withRoundEnd(
+  call: ResponseOutputWebSearchCall,
+  after: number,
+): ResponseOutputWebSearchCall {
+  const replay = readManagedWebSearchReplay(call.encrypted_content)
+  const state = replay && after > 0 && encodeReplay({ ...replay, after })
+  return state ? { ...call, encrypted_content: state } : call
+}
+
+/** The `input` items of a sent Responses body, or undefined when unknown. */
+function sentInput(
+  sentBody: string | undefined,
+): Array<JsonRecord> | undefined {
+  if (!sentBody) return undefined
+  try {
+    const sent: unknown = JSON.parse(sentBody)
+    return isRecord(sent) && Array.isArray(sent.input) ?
+        records(sent.input)
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * The calls and results as the continuation the model read carries them:
- * an operator may have edited either while Intercept held that request.
- * `sentBody` is the continuation body actually sent upstream.
+ * an operator may have edited either, or removed both, while Intercept held
+ * that request. `sentBody` is the continuation body actually sent upstream.
  */
 export function approvedCompletions(
   completed: ReadonlyArray<CompletedWebCall>,
   sentBody: string | undefined,
-): Array<CompletedWebCall> {
-  let input: Array<JsonRecord> = []
-  try {
-    const sent: unknown = sentBody ? JSON.parse(sentBody) : undefined
-    if (isRecord(sent)) input = records(sent.input)
-  } catch {
-    return [...completed]
-  }
+): Array<ApprovedWebCall> {
+  const input = sentInput(sentBody)
+  if (!input) return [...completed]
   return completed.map(({ call, result }) => {
     const sentCall = input.find(
       (item) => item.type === "function_call" && item.call_id === call.id,
@@ -340,17 +377,44 @@ export function approvedCompletions(
       (item) =>
         item.type === "function_call_output" && item.call_id === call.id,
     )
+    if (!sentCall || !sentOutput) return { call, result, removed: true }
     return {
       call:
-        typeof sentCall?.arguments === "string" ?
+        typeof sentCall.arguments === "string" ?
           { ...call, input: sentCall.arguments }
         : call,
       result:
-        typeof sentOutput?.output === "string" ?
+        typeof sentOutput.output === "string" ?
           { ...result, text: sentOutput.output }
         : result,
     }
   })
+}
+
+/**
+ * A client replays a gateway search's result as the text the model read, so
+ * an edit that sends one as structured content is refused before it goes.
+ */
+export function refuseUnreplayableResults(
+  body: string,
+  managed: ReadonlyMap<string, unknown>,
+): void {
+  const input = sentInput(body)
+  if (!input) return
+  const searches = new Set(
+    input
+      .filter((item) => isAnsweredCall(item) && managed.has(String(item.name)))
+      .map((item) => item.call_id),
+  )
+  if (
+    input.some(
+      (item) =>
+        item.type === "function_call_output"
+        && searches.has(item.call_id)
+        && typeof item.output !== "string",
+    )
+  )
+    throw unreplayableEditError()
 }
 
 function replayOf(item: unknown): ManagedWebSearchReplay | undefined {
@@ -396,7 +460,7 @@ export class ReplayedRound {
     if (ends) {
       this.open = false
       this.trailing = 0
-    } else if (!replay && !this.open && !isReasoning(item)) this.trailing -= 1
+    } else if (!replay && !this.open) this.trailing -= 1
     return ends
   }
 
@@ -406,10 +470,6 @@ export class ReplayedRound {
     this.trailing = this.open ? 0 : (replay.after ?? 0)
     return !this.open && this.trailing === 0
   }
-}
-
-function isReasoning(item: unknown): boolean {
-  return isRecord(item) && item.type === "reasoning"
 }
 
 /**

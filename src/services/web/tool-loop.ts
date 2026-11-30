@@ -1,4 +1,4 @@
-import { interceptActive, withSentBodies } from "~/lib/intercept/upstream"
+import { withSentBodies } from "~/lib/intercept/upstream"
 import { captureRequestUsageObserver } from "~/lib/request-usage"
 
 import type {
@@ -36,6 +36,7 @@ import {
 } from "./tool-output"
 import { streamManagedWebRequest } from "./tool-stream"
 import { ManagedWebUsage } from "./tool-usage"
+import { refuseUnreplayableResults } from "./web-search-replay"
 
 export interface WebEvent {
   event?: string
@@ -106,17 +107,21 @@ function parsedRecord(text: string): Record<string, unknown> | undefined {
 /** Retain the successful transport body, including compatibility recovery. */
 function createManagedDispatch(
   options: ManagedWebRequest,
-  managed: ReadonlyMap<string, ManagedWebTool>,
+  prepared: PreparedManagedWebTools,
 ): ManagedWebDispatch {
+  const { managed } = prepared
   let processedPayload = options.payload
   let sentBody: string | undefined
   return {
     async send(payload) {
       processedPayload = payload
-      const wire: { body?: string } = {}
+      const wire: { body?: string; edited?: boolean } = {}
       const response = await withSentBodies(
-        (body) => {
+        (body, edited) => {
+          if (edited && prepared.replayable)
+            refuseUnreplayableResults(body, managed)
           wire.body = body
+          wire.edited = edited
         },
         async () =>
           await options.send(payload, managed, (body) => {
@@ -124,10 +129,11 @@ function createManagedDispatch(
           }),
       )
       sentBody = wire.body
-      // Later rounds continue from the body actually sent, so an edit the
-      // operator approved in Intercept is not undone by the next round.
+      // Later rounds continue from an edit the operator approved for this
+      // send, so the next round does not undo it, even if Intercept is
+      // turned off meanwhile.
       const sent =
-        wire.body !== undefined && interceptActive() ?
+        wire.edited && wire.body !== undefined ?
           parsedRecord(wire.body)
         : undefined
       if (sent) processedPayload = sent
@@ -214,7 +220,7 @@ export async function runManagedWebRequest(
   })
   if (prepared.managed.size === 0)
     return await options.send(prepared.payload, prepared.managed, () => {})
-  const dispatch = createManagedDispatch(options, prepared.managed)
+  const dispatch = createManagedDispatch(options, prepared)
   const observedUsage = new ManagedWebUsage(
     options.protocol,
     captureRequestUsageObserver(),

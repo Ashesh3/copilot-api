@@ -278,9 +278,31 @@ export function replayConflictError(): LocalHTTPError {
   )
 }
 
+/**
+ * An approved edit sends a gateway web search's result as structured
+ * content. The client replays that result as text in later turns, so the
+ * request is not sent rather than diverge from what the model read.
+ */
+export function unreplayableEditError(): LocalHTTPError {
+  const body = {
+    error: {
+      code: "intercept_unreplayable_edit",
+      type: "api_error",
+      message:
+        "An edit approved in Intercept sends a web search result as structured content, which the client's history cannot replay, so the request was not sent. Edit the result as text.",
+    },
+  }
+  return new LocalHTTPError(
+    body.error.message,
+    Response.json(body, { status: 409 }),
+    body,
+  )
+}
+
 const INTERCEPT_CONTROL_CODES = new Set([
   "intercept_dropped",
   "intercept_replay_conflict",
+  "intercept_unreplayable_edit",
 ])
 
 /**

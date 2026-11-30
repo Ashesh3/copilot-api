@@ -400,6 +400,22 @@ describe("a replayed round stays whole", () => {
       blockIds(turns[1].content, "id"),
     )
   })
+
+  test("reasoning after a round's last search stays before its result", async () => {
+    const later = { ...reasoning, id: "rs_2", encrypted_content: "enc_2" }
+    const { sent, result } = run(payload(), [[search, later], [answer]], {
+      stream: false,
+    })
+    const output = ((await result) as JsonRecord).output
+
+    expect(sent[1].input).toEqual([user, search, later, searchOutput])
+    expect(expandReplayedSearches(output)).toEqual([
+      replayed(search),
+      later,
+      searchOutput,
+      answer,
+    ])
+  })
 })
 
 describe("gateway-run search: choices, cancellation, and limits", () => {
@@ -442,6 +458,25 @@ describe("gateway-run search: choices, cancellation, and limits", () => {
       mode: "auto",
       tools: [{ type: "function", name: "web_search" }],
     })
+  })
+
+  test("a hosted search declared inside an input item runs in the gateway", async () => {
+    const declared = {
+      type: "additional_tools",
+      role: "developer",
+      tools: [{ type: "web_search" }],
+    }
+    const source = payload({ input: [declared, user], tools: [shell] })
+    const { sent, result } = run(source, [[search], [answer]], {
+      stream: false,
+    })
+    await result
+
+    const [first] = sent[0].input as Array<JsonRecord>
+    expect(first.tools).toEqual([
+      expect.objectContaining({ type: "function", name: "web_search" }),
+    ])
+    expect(sent).toHaveLength(2)
   })
 
   test("a request aborted while its first round arrives is not answered", async () => {

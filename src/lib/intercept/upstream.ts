@@ -7,7 +7,11 @@ import { getClientSessionId } from "~/lib/request-session"
 
 import { isInterceptBypassed } from "./assistant-model"
 import { extractModelFromBody } from "./canonical"
-import { type InterceptRequestSnapshot, interceptEngine } from "./engine"
+import {
+  type InterceptMatchSubject,
+  type InterceptRequestSnapshot,
+  interceptEngine,
+} from "./engine"
 import { replayConflictError } from "./items"
 import { applyEdits, computeEdits, digestText } from "./json-edits"
 import {
@@ -51,8 +55,8 @@ export interface UpstreamSend {
    * other request, with those tools kept.
    */
   ownsWebTools?: boolean
-  /** The client's own request body, which the filters also match. */
-  alsoMatch?: string
+  /** The client's own request, which the filters also match. */
+  alsoMatch?: InterceptMatchSubject
 }
 
 type TextSend = UpstreamSend & { body: string }
@@ -168,22 +172,23 @@ async function bodyToSend(
 
 /**
  * The client's own request while the gateway works for it: the filters
- * match it besides each rewritten send, so a request selected by its
- * original text keeps every step that serves it.
+ * match it besides each send that serves it (rewritten rounds, searches,
+ * page reads), so a request selected by its path, model or text keeps every
+ * step that serves it.
  */
-const matchSubject = new AsyncLocalStorage<string>()
+const matchSubject = new AsyncLocalStorage<InterceptMatchSubject>()
 
 /**
- * Run `work` with `body` as the client's own request for the filters. A
+ * Run `work` with `subject` as the client's own request for the filters. A
  * stream it returns keeps that scope while it is read, since later rounds
  * run as the client reads them.
  */
-export async function withInterceptMatchBody<T>(
-  body: string,
+export async function withInterceptMatchSubject<T>(
+  subject: InterceptMatchSubject,
   work: () => Promise<T>,
 ): Promise<T> {
-  const result = await matchSubject.run(body, work)
-  return isAsyncIterable(result) ? (inMatchScope(body, result) as T) : result
+  const result = await matchSubject.run(subject, work)
+  return isAsyncIterable(result) ? (inMatchScope(subject, result) as T) : result
 }
 
 function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
@@ -193,7 +198,7 @@ function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
 }
 
 function inMatchScope(
-  body: string,
+  subject: InterceptMatchSubject,
   source: AsyncIterable<unknown>,
 ): AsyncIterable<unknown> {
   return {
@@ -201,21 +206,16 @@ function inMatchScope(
       const iterator = source[Symbol.asyncIterator]()
       return {
         next: async () =>
-          await matchSubject.run(body, async () => await iterator.next()),
+          await matchSubject.run(subject, async () => await iterator.next()),
         return: async (value?: unknown) =>
           await matchSubject.run(
-            body,
+            subject,
             async () =>
               (await iterator.return?.(value)) ?? { done: true, value },
           ),
       }
     },
   }
-}
-
-/** Whether Intercept is on for sends made now. */
-export function interceptActive(): boolean {
-  return !isInterceptBypassed() && interceptEngine.isEnabled()
 }
 
 /**
@@ -251,7 +251,7 @@ export function interceptMayHold(
 function withoutUnseenWebTools(
   request: UpstreamSend,
   body: string,
-  alsoMatch: string | undefined,
+  alsoMatch: InterceptMatchSubject | undefined,
 ): string {
   if (request.ownsWebTools || !interceptEngine.isEnabled()) return body
   const stripped = withoutUpstreamWebTools(body)
@@ -271,14 +271,18 @@ function withoutUnseenWebTools(
   return mayHold ? stripped : body
 }
 
-const sentBodyListener = new AsyncLocalStorage<(body: string) => void>()
+const sentBodyListener = new AsyncLocalStorage<
+  (body: string, edited: boolean) => void
+>()
 
 /**
  * Run `work`, reporting the request body each upstream send inside it puts
- * on the wire: the operator's approved edit when Intercept held it.
+ * on the wire, before it goes, and whether it differs from the body the
+ * gateway asked to send (an operator's approved edit, when Intercept held
+ * it). A listener refuses a body by throwing; nothing is sent then.
  */
 export async function withSentBodies<T>(
-  onSent: (body: string) => void,
+  onSent: (body: string, edited: boolean) => void,
   work: () => Promise<T>,
 ): Promise<T> {
   return await sentBodyListener.run(onSent, work)
@@ -300,7 +304,8 @@ async function decideSend(
     : requestBody
   // The filters also match the body before the gateway rewrote it.
   const alsoMatch =
-    subject ?? (outgoing === requestBody ? undefined : (requestBody as string))
+    subject
+    ?? (outgoing === requestBody ? undefined : { body: requestBody as string })
   const sent: SentRequest = {
     ...request,
     body: outgoing,
@@ -316,8 +321,13 @@ async function decideSend(
     body: outgoing,
     alsoMatch,
   })
-  // An approved edit, or a replayed one, gets the same guard.
-  const approved = withoutUnseenWebTools(request, decided.body, alsoMatch)
+  // An approved edit, or a replayed one, gets the same guard, still matched
+  // against the body the operator was shown.
+  const approved = withoutUnseenWebTools(
+    request,
+    decided.body,
+    alsoMatch ?? { body: outgoing },
+  )
   sent.body = approved
   sent.snapshot =
     decided.snapshot && approved !== decided.body ?
@@ -339,13 +349,14 @@ export async function interceptUpstreamSend(
 ): Promise<Response> {
   if (isInterceptBypassed()) {
     if (typeof request.body === "string")
-      sentBodyListener.getStore()?.(request.body)
+      sentBodyListener.getStore()?.(request.body, false)
     return await send(undefined)
   }
   const owner = ownerStorage.getStore()
   const sent = await decideSend(request, owner)
   const body = sent.body === request.body ? undefined : (sent.body as string)
-  if (typeof sent.body === "string") sentBodyListener.getStore()?.(sent.body)
+  if (typeof sent.body === "string")
+    sentBodyListener.getStore()?.(sent.body, body !== undefined)
   if (owner) {
     // Recorded even while Intercept is off, so turning it on mid-send still
     // attributes the settled response to the attempt that produced it.

@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 
-import type { InterceptRequestSnapshot } from "./engine"
+import type { InterceptMatchSubject, InterceptRequestSnapshot } from "./engine"
 
 export type JsonPath = Array<string | number>
 
@@ -48,8 +48,8 @@ export interface SentRequest {
   body: unknown
   snapshot?: InterceptRequestSnapshot
   signal?: AbortSignal | null
-  /** The client's own request body, which the filters also match. */
-  alsoMatch?: string
+  /** The client's own request, which the filters also match. */
+  alsoMatch?: InterceptMatchSubject
 }
 
 type Settle = (response: Response) => Promise<Response>

@@ -6,6 +6,7 @@ import { interceptEngine } from "~/lib/intercept/engine"
 import {
   interceptMayHold,
   interceptUpstreamSend,
+  withInterceptMatchSubject,
 } from "~/lib/intercept/upstream"
 import { state } from "~/lib/state"
 import { tokenPool } from "~/lib/token-pool"
@@ -128,11 +129,16 @@ const codexBody = JSON.stringify({
 async function sentBody(
   options: {
     ownsWebTools?: boolean
+    body?: string
     edit?: (phase: string, body: string) => string
   } = {},
 ) {
   let sent: string | undefined
-  const { edit = (_phase: string, body: string) => body, ...send } = options
+  const {
+    edit = (_phase: string, body: string) => body,
+    body: source = codexBody,
+    ...send
+  } = options
   const { unsubscribe } = operator(edit)
   try {
     await interceptUpstreamSend(
@@ -142,11 +148,11 @@ async function sentBody(
         url: "https://api.githubcopilot.com/responses",
         upstream: "copilot",
         headers: {},
-        body: codexBody,
+        body: source,
         ...send,
       },
       (body) => {
-        sent = body ?? codexBody
+        sent = body ?? source
         return Promise.resolve(Response.json({ output: [] }))
       },
     )
@@ -253,6 +259,54 @@ test("a hosted search added by an operator's edit is removed before sending", as
   expect(body).not.toHaveProperty("web_search_options")
 })
 
+test("a hosted search spelled with a JSON escape is still removed", async () => {
+  interceptEngine.updateConfig({ enabled: true, direction: "request" })
+
+  const body = await sentBody({
+    edit: () =>
+      String.raw`{"model":"gpt-fixture","tools":[{"type":"web_\u0073earch"}]}`,
+  })
+
+  expect(body).not.toHaveProperty("tools")
+})
+
+test("a hosted search declared inside an input item is removed", async () => {
+  interceptEngine.updateConfig({ enabled: true, direction: "request" })
+  const shell = { type: "function", name: "shell", parameters: {} }
+
+  const body = await sentBody({
+    body: JSON.stringify({
+      model: "gpt-fixture",
+      input: [
+        {
+          type: "additional_tools",
+          role: "developer",
+          tools: [{ type: "web_search" }, shell],
+        },
+      ],
+    }),
+  })
+
+  expect((body.input as Array<Json>)[0].tools).toEqual([shell])
+})
+
+test("an edit that removes the filtered text cannot add a hosted search", async () => {
+  filterOn({ field: "requestBody", operator: "contains", value: "SELECTED" })
+
+  const body = await sentBody({
+    body: JSON.stringify({ model: "gpt-fixture", input: "SELECTED request" }),
+    edit: () =>
+      JSON.stringify({
+        model: "gpt-fixture",
+        input: "plain request",
+        tools: [{ type: "web_search" }],
+      }),
+  })
+
+  expect(body.input).toBe("plain request")
+  expect(body).not.toHaveProperty("tools")
+})
+
 test("a response-header filter keeps hosted search out of the request it may hold", async () => {
   filterOn({
     field: "header",
@@ -298,6 +352,40 @@ test("dropping a gateway web search reaches the client as an Intercept error", a
   }
 })
 
+test("a header filter sees the MCP search's own headers", async () => {
+  filterOn({
+    field: "header",
+    headerName: "x-mcp-tools",
+    operator: "equals",
+    value: "web_search",
+  })
+  const { held, unsubscribe } = operator((_phase, body) => body)
+  try {
+    await executeWebSearch("original query")
+
+    expect(held).toContain("request")
+  } finally {
+    unsubscribe()
+  }
+})
+
+test("a search serving a client request its filters select is held too", async () => {
+  filterOn({ field: "model", operator: "equals", value: "gpt-fixture" })
+  interceptEngine.updateConfig({ direction: "response" })
+  const { held, unsubscribe } = operator((_phase, body) => body)
+  try {
+    await withInterceptMatchSubject(
+      { path: "/responses", model: "gpt-fixture", body: "{}" },
+      async () => await executeWebSearch("original query"),
+    )
+
+    // The MCP search names no model; the client's request selects it.
+    expect(held).toEqual(["response"])
+  } finally {
+    unsubscribe()
+  }
+})
+
 function searchCall(id: string) {
   return {
     type: "function_call",
@@ -308,14 +396,10 @@ function searchCall(id: string) {
   }
 }
 
-test("a later search round keeps the result an operator edited in the round before", async () => {
-  interceptEngine.updateConfig({ enabled: true, direction: "request" })
-  let edited = false
-  const { unsubscribe } = operator((_phase, body) => {
-    if (edited || !body.includes("first result")) return body
-    edited = true
-    return body.replace("first result", "operator result")
-  })
+/** Run two search rounds and an answer through Intercept, as Codex would. */
+async function searchTwice(
+  options: { afterSend?: (round: number) => void } = {},
+) {
   const rounds = [
     [searchCall("call_1")],
     [searchCall("call_2")],
@@ -327,45 +411,119 @@ test("a later search round keeps the result an operator edited in the round befo
     tools: [{ type: "web_search" }],
   }
   const inputs: Array<string> = []
+  const result = await runWithWebTools(source, () =>
+    runManagedWebRequest({
+      protocol: "responses",
+      nativeResponses: true,
+      gatewaySearch: true,
+      payload: source,
+      send: async (body) => {
+        const response = await interceptUpstreamSend(
+          {
+            method: "POST",
+            path: "/responses",
+            url: "https://api.githubcopilot.com/responses",
+            upstream: "copilot",
+            headers: {},
+            body: JSON.stringify(body),
+          },
+          (sent) => {
+            inputs.push(sent ?? JSON.stringify(body))
+            options.afterSend?.(inputs.length)
+            const output = rounds[inputs.length - 1]
+            return Promise.resolve(
+              Response.json({ id: "resp", status: "completed", output }),
+            )
+          },
+        )
+        return (await response.json()) as Json
+      },
+      execute: (webCall) =>
+        Promise.resolve({
+          text: webCall.id === "call_1" ? "first result" : "second result",
+          isError: false,
+        }),
+    }),
+  )
+  return { inputs, output: (result as Json).output as Array<Json> }
+}
+
+/** An operator who edits only the first request carrying the first result. */
+function editFirstResult(edit: (body: Json) => void) {
+  let edited = false
+  return operator((_phase, body) => {
+    if (edited || !body.includes("first result")) return body
+    edited = true
+    const parsed = JSON.parse(body) as Json
+    edit(parsed)
+    return JSON.stringify(parsed)
+  })
+}
+
+function resultOf(body: Json, callId: string): Json {
+  const output = (body.input as Array<Json>).find(
+    (item) => item.type === "function_call_output" && item.call_id === callId,
+  )
+  if (!output) throw new Error(`No result for ${callId}`)
+  return output
+}
+
+test("a later search round keeps the result an operator edited in the round before", async () => {
+  interceptEngine.updateConfig({ enabled: true, direction: "request" })
+  const { unsubscribe } = editFirstResult((body) => {
+    resultOf(body, "call_1").output = "operator result"
+  })
   try {
-    await runWithWebTools(source, () =>
-      runManagedWebRequest({
-        protocol: "responses",
-        nativeResponses: true,
-        gatewaySearch: true,
-        payload: source,
-        send: async (body) => {
-          const response = await interceptUpstreamSend(
-            {
-              method: "POST",
-              path: "/responses",
-              url: "https://api.githubcopilot.com/responses",
-              upstream: "copilot",
-              headers: {},
-              body: JSON.stringify(body),
-            },
-            (sent) => {
-              inputs.push(sent ?? JSON.stringify(body))
-              const output = rounds[inputs.length - 1]
-              return Promise.resolve(
-                Response.json({ id: "resp", status: "completed", output }),
-              )
-            },
-          )
-          return (await response.json()) as Json
-        },
-        execute: (webCall) =>
-          Promise.resolve({
-            text: webCall.id === "call_1" ? "first result" : "second result",
-            isError: false,
-          }),
-      }),
+    // Turning Intercept off while the edited round is out does not undo it.
+    const { inputs } = await searchTwice({
+      afterSend: (round) => {
+        if (round === 2) interceptEngine.updateConfig({ enabled: false })
+      },
+    })
+
+    expect(inputs).toHaveLength(3)
+    expect(inputs[2]).toContain("operator result")
+    expect(inputs[2]).not.toContain("first result")
+  } finally {
+    unsubscribe()
+  }
+})
+
+test("a search the operator removes is left out of the client's history", async () => {
+  interceptEngine.updateConfig({ enabled: true, direction: "request" })
+  const { unsubscribe } = editFirstResult((body) => {
+    body.input = (body.input as Array<Json>).filter(
+      (item) => item.call_id !== "call_1",
+    )
+  })
+  try {
+    const { output } = await searchTwice()
+
+    const searches = output.filter((item) => item.type === "web_search_call")
+    expect(searches.map((item) => item.id)).toEqual(["ws_call_2"])
+  } finally {
+    unsubscribe()
+  }
+})
+
+test("an edit that makes a search result structured is refused before sending", async () => {
+  interceptEngine.updateConfig({ enabled: true, direction: "request" })
+  const { unsubscribe } = editFirstResult((body) => {
+    resultOf(body, "call_1").output = [
+      { type: "input_text", text: "operator result" },
+    ]
+  })
+  try {
+    const failure = await searchTwice().then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+
+    expect(failure).toHaveProperty(
+      "clientBody.error.code",
+      "intercept_unreplayable_edit",
     )
   } finally {
     unsubscribe()
   }
-
-  expect(inputs).toHaveLength(3)
-  expect(inputs[2]).toContain("operator result")
-  expect(inputs[2]).not.toContain("first result")
 })

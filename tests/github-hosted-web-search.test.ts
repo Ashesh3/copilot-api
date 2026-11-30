@@ -362,20 +362,33 @@ test("a URL requested through web_search is opened entirely by GitHub", async ()
   expect(JSON.stringify(requests[0].body)).not.toContain("_copilot_web_search")
 })
 
-test("a gateway-run search keeps the declaration's cached-only access and domains", async () => {
-  const source = {
-    type: "web_search",
-    external_web_access: false,
-    filters: { allowed_domains: ["pages.test"] },
-  }
-  const context = runWithWebTools({ tools: [source] }, () => webToolsContext())
+const cachedSource = {
+  type: "web_search",
+  external_web_access: false,
+  filters: { allowed_domains: ["pages.test"] },
+  user_location: { type: "approximate", city: "Berlin" },
+}
+
+function runDeclared(replacesHosted: boolean) {
+  const context = runWithWebTools({ tools: [cachedSource] }, () =>
+    webToolsContext(),
+  )
   if (!context) throw new Error("Missing web tool context")
-  const run = (query: string) =>
-    executeManagedWebCall(
+  return async (query: string) =>
+    await executeManagedWebCall(
       { id: "call_page", name: "web_search", input: { query } },
-      { kind: "search", maxUses: 8, source },
+      {
+        kind: "search",
+        maxUses: 8,
+        source: cachedSource,
+        ...(replacesHosted ? { replacesHosted: true as const } : {}),
+      },
       { context },
     )
+}
+
+test("a gateway-run search keeps the declaration's cached-only access, domains and location", async () => {
+  const run = runDeclared(true)
 
   const read = await run("Open https://pages.test/guide")
   expect(read.text).toContain("REMOTE_PAGE_EVIDENCE")
@@ -395,6 +408,20 @@ test("a gateway-run search keeps the declaration's cached-only access and domain
 
   // The MCP search has no cached mode, so a query still searches live.
   expect((await run("latest scanner rules")).text).toBe("MCP_SEARCH_ONLY")
+  const search = requests.find(
+    (request) => request.body.method === "tools/call",
+  )
+  expect(JSON.stringify(search?.body.params)).toContain("Berlin")
+})
+
+test("a search the gateway always ran keeps its live page reads", async () => {
+  const run = runDeclared(false)
+
+  const read = await run("Open https://pages.test/guide")
+  expect(read.text).toContain("REMOTE_PAGE_EVIDENCE")
+  expect(requests[0].body.tools).toEqual([
+    { type: "web_search", external_web_access: true },
+  ])
 })
 
 test.each([

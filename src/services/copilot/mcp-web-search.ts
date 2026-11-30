@@ -464,14 +464,19 @@ async function sendSearchCall(
   options: McpFetchOptions & { sessionId: string },
 ): Promise<Response> {
   const { credentials, signal } = options
-  const send = async (sessionId: string, reason: UpstreamSendReason) =>
-    await interceptUpstreamSend(
+  const send = async (sessionId: string, reason: UpstreamSendReason) => {
+    // The filters see the headers sent, except the credential.
+    const { Authorization: _credential, ...headers } = mcpHeaders(
+      credentials,
+      sessionId,
+    )
+    return await interceptUpstreamSend(
       {
         method: "POST",
         path: MCP_PATH,
         url: `${credentials.baseUrl}${MCP_PATH}`,
         upstream: "copilot",
-        headers: { "content-type": "application/json" },
+        headers,
         body: JSON.stringify(request),
         signal,
         reason,
@@ -479,6 +484,7 @@ async function sendSearchCall(
       async (body) =>
         await mcpFetch(request, { credentials, sessionId, signal, body }),
     )
+  }
   const { response } = await interceptLogicalSend(async () => {
     const first = await send(options.sessionId, "initial")
     if (first.ok || !MCP_SESSION_RETRY_STATUSES.has(first.status))
@@ -596,6 +602,9 @@ export const getWebSearchToolOptions = (
   }
 }
 
+const locationConstraint = (location: Record<string, unknown>): string =>
+  `Use this approximate user location when relevant: ${JSON.stringify(location)}.`
+
 const describeWebSearch = (options: WebSearchToolOptions): string => {
   const constraints: Array<string> = []
   if (options.allowedDomains) {
@@ -609,9 +618,7 @@ const describeWebSearch = (options: WebSearchToolOptions): string => {
     )
   }
   if (options.userLocation) {
-    constraints.push(
-      `Use this approximate user location when relevant: ${JSON.stringify(options.userLocation)}.`,
-    )
+    constraints.push(locationConstraint(options.userLocation))
   }
 
   return [
@@ -726,9 +733,15 @@ export const isResponsesWebSearchFunctionTool = (tool: unknown): boolean =>
   && tool.type === "function"
   && tool.name === MCP_WEB_SEARCH_TOOL
 
+/**
+ * The query to search, with the declaration's constraints. `userLocation`
+ * is the approximate location a hosted search the gateway runs in Copilot's
+ * place was declared with.
+ */
 export const buildWebSearchQuery = (
   rawArguments: string,
   functionTool?: unknown,
+  options: { userLocation?: Record<string, unknown> } = {},
 ): string => {
   let query = rawArguments
   let argumentOptions: WebSearchToolOptions = {}
@@ -774,6 +787,9 @@ export const buildWebSearchQuery = (
   }
   if (blockedDomains) {
     constraints.push(`Do not use sources from: ${blockedDomains.join(", ")}.`)
+  }
+  if (options.userLocation) {
+    constraints.push(locationConstraint(options.userLocation))
   }
 
   return constraints.length > 0 ?

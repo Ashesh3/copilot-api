@@ -11,7 +11,7 @@ import { HTTPError } from "~/lib/error"
 import {
   interceptLogicalSend,
   interceptMayHold,
-  withInterceptMatchBody,
+  withInterceptMatchSubject,
 } from "~/lib/intercept/upstream"
 import {
   getModelReasoningConfig,
@@ -608,10 +608,15 @@ export const createResponses = async (
           | AsyncIterable<WebEvent>
       },
     })
-  // Each round and search step is matched against the client's own request
-  // too, so the rewrite never moves this traffic out of the filters.
+  // Each round, search and page read is matched against the client's own
+  // request too, so the filters that select it cover every step serving it.
+  const subject = {
+    path: "/responses",
+    ...(typeof payload.model === "string" ? { model: payload.model } : {}),
+    body: JSON.stringify(payload),
+  }
   return (await (gatewaySearch ?
-    withInterceptMatchBody(JSON.stringify(payload), run)
+    withInterceptMatchSubject(subject, run)
   : run())) as CreateResponsesReturn
 }
 

@@ -26,7 +26,11 @@ import {
   withoutUnexecutedManagedCalls,
 } from "./tool-output"
 import { placeEvents, type StreamPosition } from "./tool-stream-events"
-import { approvedCompletions, withReplayedSearches } from "./web-search-replay"
+import {
+  type ApprovedWebCall,
+  approvedCompletions,
+  withReplayedSearches,
+} from "./web-search-replay"
 
 // A native Responses client keeps each search the gateway answers as a
 // `web_search_call` whose state replays the call and its result (see
@@ -53,15 +57,27 @@ interface ReplayedStreamRoundState {
   ) => Iterable<WebEvent>
 }
 
-/** The items that replaced answered calls, by their upstream output index. */
+/**
+ * The items that replaced answered calls, by their upstream output index. A
+ * call the operator removed has none, so its events are dropped.
+ */
 function replacedItems(
   response: JsonRecord,
   visible: JsonRecord,
 ): Map<number, JsonRecord> {
-  const before = records(response.output)
+  const searches = new Map(
+    records(visible.output)
+      .filter((item) => item.type === "web_search_call")
+      .map((item) => [String(item.id), item]),
+  )
   const replaced = new Map<number, JsonRecord>()
-  for (const [index, item] of records(visible.output).entries())
-    if (item !== before[index]) replaced.set(index, item)
+  for (const [index, item] of records(response.output).entries()) {
+    const search =
+      item.type === "function_call" ?
+        searches.get(`ws_${String(item.call_id)}`)
+      : undefined
+    if (search) replaced.set(index, search)
+  }
   return replaced
 }
 
@@ -95,7 +111,7 @@ async function continueRound(
   dispatch: ManagedWebDispatch,
   response: JsonRecord,
   completed: ReadonlyArray<CompletedWebCall>,
-): Promise<{ next: WebResponse; approved: Array<CompletedWebCall> }> {
+): Promise<{ next: WebResponse; approved: Array<ApprovedWebCall> }> {
   const payload = continuationPayload(dispatch.processedPayload(), response, {
     completed,
     protocol: "responses",

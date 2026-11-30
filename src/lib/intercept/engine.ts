@@ -84,10 +84,20 @@ export interface InterceptRequestInput {
   body: string
   signal?: AbortSignal | null
   /**
-   * The client's own request body when the gateway rewrote it (web tools it
-   * runs itself); the filters match either body.
+   * The client's own request when this send serves it (rewritten, or a step
+   * such as a search); the filters match either.
    */
-  alsoMatch?: string
+  alsoMatch?: InterceptMatchSubject
+}
+
+/**
+ * A client's own request as the filters see it while the gateway sends for
+ * it. Path and model, when given, replace the send's own.
+ */
+export interface InterceptMatchSubject {
+  body: string
+  path?: string
+  model?: string
 }
 
 /** Request facts kept so a later response decision has the full context. */
@@ -98,8 +108,8 @@ export interface InterceptRequestSnapshot {
   body: string
   headers: Record<string, string>
   sessionId?: string
-  /** As on `InterceptRequestInput`: the filters match either body. */
-  alsoMatch?: string
+  /** As on `InterceptRequestInput`: the filters match either request. */
+  alsoMatch?: InterceptMatchSubject
 }
 
 export interface InterceptRequestOutcome {
@@ -187,14 +197,24 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** The request bodies the filters match: as sent, and as the client wrote it. */
-function requestBodies(
-  body: string,
-  alsoMatch: string | undefined,
-): Array<string> {
-  return alsoMatch === undefined || alsoMatch === body ?
-      [body]
-    : [body, alsoMatch]
+/** The contexts the filters match: the send itself, and the client's request. */
+function subjectContexts<
+  T extends { path: string; model?: string; requestBody: string },
+>(context: T, alsoMatch: InterceptMatchSubject | undefined): Array<T> {
+  if (!alsoMatch) return [context]
+  const client = {
+    ...context,
+    requestBody: alsoMatch.body,
+    path: alsoMatch.path ?? context.path,
+    model: alsoMatch.model ?? context.model,
+  }
+  return (
+      client.requestBody === context.requestBody
+        && client.path === context.path
+        && client.model === context.model
+    ) ?
+      [context]
+    : [context, client]
 }
 
 const ERROR_BODY_EXCERPT = 600
@@ -309,7 +329,7 @@ export class InterceptEngine {
     context: Omit<InterceptMatchContext, "phase">,
     options: {
       unknown?: ReadonlyArray<InterceptFilterField>
-      alsoMatch?: string
+      alsoMatch?: InterceptMatchSubject
     } = {},
   ): boolean {
     if (isInterceptBypassed() || !this.config.enabled) return false
@@ -319,16 +339,16 @@ export class InterceptEngine {
       "header" as const,
       "responseBody" as const,
     ])
-    return requestBodies(context.requestBody, options.alsoMatch).some(
-      (requestBody) =>
+    return subjectContexts(context, options.alsoMatch).some(
+      (subject) =>
         filtersMayMatch(
           this.config,
-          { ...context, requestBody, phase: "request" },
+          { ...subject, phase: "request" },
           requestUnknown,
         )
         || filtersMayMatch(
           this.config,
-          { ...context, requestBody, phase: "response" },
+          { ...subject, phase: "response" },
           responseUnknown,
         ),
     )
@@ -909,19 +929,19 @@ export class InterceptEngine {
 
     requestSnapshot.model = extractModelFromBody(input.body)
     requestSnapshot.sessionId = getClientSessionId()
-    const matches = requestBodies(input.body, input.alsoMatch).some(
-      (requestBody) =>
-        shouldIntercept(this.config, {
-          phase: "request",
-          path: input.path,
-          upstream: input.upstream,
-          providerId: input.providerId,
-          model: requestSnapshot.model,
-          sessionId: requestSnapshot.sessionId,
-          headers: input.headers,
-          requestBody,
-        }),
-    )
+    const matches = subjectContexts(
+      {
+        phase: "request" as const,
+        path: input.path,
+        upstream: input.upstream,
+        providerId: input.providerId,
+        model: requestSnapshot.model,
+        sessionId: requestSnapshot.sessionId,
+        headers: input.headers,
+        requestBody: input.body,
+      },
+      input.alsoMatch,
+    ).some((context) => shouldIntercept(this.config, context))
     if (!matches) return unchanged
 
     const canonical = parseCanonicalView({
@@ -1026,9 +1046,9 @@ export class InterceptEngine {
 
     const snapshot = input.requestSnapshot
     const responseHeaders = Object.fromEntries(input.response.headers.entries())
-    // The filters match the request as sent or as the client wrote it.
-    const contexts = requestBodies(snapshot.body, snapshot.alsoMatch).map(
-      (requestBody) => ({
+    // The filters match the request as sent or the client's own request.
+    const contexts = subjectContexts(
+      {
         phase: "response" as const,
         path: input.path,
         upstream: input.upstream,
@@ -1036,8 +1056,9 @@ export class InterceptEngine {
         model: snapshot.model,
         sessionId: snapshot.sessionId,
         headers: responseHeaders,
-        requestBody,
-      }),
+        requestBody: snapshot.body,
+      },
+      snapshot.alsoMatch,
     )
     const confirmed = () =>
       contexts.some((context) => responseMatchConfirmed(this.config, context))

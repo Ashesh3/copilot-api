@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 
 import { LocalHTTPError } from "~/lib/error"
+import { TOOL_CONTAINER_ITEMS } from "~/lib/intercept/upstream-web-tools"
 import { parseReasoningEffort } from "~/lib/model-suffix"
 import { parseRoutingMetadataRecord } from "~/lib/routing-affinity"
 
@@ -13,6 +14,11 @@ export interface ManagedWebTool {
   source: Record<string, unknown>
   /** Droid's own WebSearch or FetchUrl, answered with replay carriers. */
   droid?: DroidWebToolKind
+  /**
+   * A hosted search the gateway runs in Copilot's place while Intercept may
+   * hold its traffic, so the declaration binds it as Copilot would.
+   */
+  replacesHosted?: true
 }
 export interface WebToolsContext {
   enabled: boolean
@@ -65,11 +71,7 @@ function toolDeclarations(
     )
   if (Array.isArray(source.input))
     for (const item of source.input)
-      if (
-        isRecord(item)
-        && (item.type === "additional_tools"
-          || item.type === "tool_search_output")
-      )
+      if (isRecord(item) && TOOL_CONTAINER_ITEMS.has(String(item.type)))
         declarations.push(...toolDeclarations(item))
   return declarations
 }
@@ -492,10 +494,10 @@ class ManagedDeclarations {
         this.kinds.add("search")
         return tool
       }
-      const replaced = this.manage(
-        name ?? "web_search",
-        definition("search", tool),
-      )
+      const replaced = this.manage(name ?? "web_search", {
+        ...definition("search", tool),
+        replacesHosted: true,
+      })
       this.hostedName ??= toolName(replaced)
       return replaced
     }
@@ -551,6 +553,32 @@ class ManagedDeclarations {
       : tool,
     )
     return { ...choice, tools }
+  }
+
+  /**
+   * While the gateway runs search, a hosted search declared inside an input
+   * item is replaced like a top-level one, so it cannot run inside the
+   * upstream call.
+   */
+  declareNested(payload: Record<string, unknown>): void {
+    if (!this.gatewaySearch || !Array.isArray(payload.input)) return
+    payload.input = payload.input.map((item: unknown) => {
+      if (
+        !isRecord(item)
+        || !TOOL_CONTAINER_ITEMS.has(String(item.type))
+        || !Array.isArray(item.tools)
+        || !item.tools.some(
+          (tool: unknown) => isRecord(tool) && isHostedSearch(tool),
+        )
+      )
+        return item
+      return {
+        ...item,
+        tools: item.tools.map((tool: unknown) =>
+          isRecord(tool) && isHostedSearch(tool) ? this.declare(tool) : tool,
+        ),
+      }
+    })
   }
 
   private manage(
@@ -633,6 +661,7 @@ export function prepareManagedWebTools(
     tools,
   })
   payload.tools = tools.map((tool) => declarations.declare(tool))
+  declarations.declareNested(payload)
   if (defaultsAllowed)
     payload.tools.push(...declarations.defaults(hostedDefault))
   if (payload.tool_choice !== undefined)
