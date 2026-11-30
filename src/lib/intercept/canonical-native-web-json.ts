@@ -144,20 +144,28 @@ function rejectStructure(): never {
   )
 }
 
-/**
- * True when every element of `items` is a JSON primitive (string, number,
- * boolean, null) and none is a protected placeholder. Such arrays (e.g.
- * `queries: string[]` in a web_search action) carry no protected structure
- * and may have items added or removed.
- */
-function isPlainPrimitiveArray(items: ReadonlyArray<unknown>): boolean {
-  return items.every(
-    (item) =>
-      item === null
-      || typeof item === "number"
-      || typeof item === "boolean"
-      || (typeof item === "string" && !item.startsWith(PROTECTED_PREFIX)),
+type PrimitiveKind = "string" | "number" | "boolean"
+
+function plainPrimitiveOf(item: unknown, kind: PrimitiveKind): boolean {
+  return (
+    typeof item === kind
+    && (typeof item !== "string" || !item.startsWith(PROTECTED_PREFIX))
   )
+}
+
+/**
+ * The primitive type shared by every element of a non-empty, placeholder-free
+ * array. Such arrays (e.g. `queries: string[]` in a web_search action) carry no
+ * protected structure, so entries of that same type may be added or removed.
+ * Empty, mixed, and object arrays return undefined and keep their length.
+ */
+function uniformPrimitiveKind(
+  items: ReadonlyArray<unknown>,
+): PrimitiveKind | undefined {
+  const kind = typeof items[0]
+  if (kind !== "string" && kind !== "number" && kind !== "boolean")
+    return undefined
+  return items.every((item) => plainPrimitiveOf(item, kind)) ? kind : undefined
 }
 
 /** Restore protected values only at their original paths and with exact markers. */
@@ -180,7 +188,10 @@ export function restoreNativeWebJson(
     path: JsonPath,
   ): unknown => {
     if (!Array.isArray(after)) rejectStructure()
-    if (isPlainPrimitiveArray(before) && isPlainPrimitiveArray(after)) {
+    const kind = uniformPrimitiveKind(before)
+    if (kind) {
+      if (!after.every((item) => plainPrimitiveOf(item, kind)))
+        rejectStructure()
       return after
     }
     if (after.length !== before.length) rejectStructure()

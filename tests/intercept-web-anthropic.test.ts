@@ -394,6 +394,37 @@ describe("Anthropic native web records", () => {
     )
   })
 
+  test("resizable plaintext arrays keep their element type; other arrays keep their length", () => {
+    const original = {
+      queries: ["old query"],
+      results: [],
+      pages: [{ url: "https://example.test/a" }],
+    }
+    const edit = (change: Record<string, unknown>) =>
+      restoreNativeWebJson(original, JSON.stringify({ ...original, ...change }))
+    expect(edit({ queries: ["a", "b", "c"] })).toEqual({
+      ...original,
+      queries: ["a", "b", "c"],
+    })
+    expect(edit({ queries: [] })).toEqual({ ...original, queries: [] })
+    for (const change of [
+      { queries: [42] },
+      { queries: ["a", null] },
+      { queries: ["a", { text: "b" }] },
+      { results: ["invented"] },
+      { results: [{ url: "https://example.test/b" }] },
+      { pages: ["https://example.test/a"] },
+      {
+        pages: [
+          { url: "https://example.test/a" },
+          { url: "https://example.test/b" },
+        ],
+      },
+    ]) {
+      expect(() => edit(change)).toThrow(CanonicalEditError)
+    }
+  })
+
   test("rejects moved protected markers and newly invented protected fields", () => {
     const twoResults = {
       ...result,

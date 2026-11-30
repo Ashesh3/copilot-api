@@ -248,6 +248,10 @@ export function plainDocumentFor(block: JsonRecord, text: string): JsonRecord {
     throw new CanonicalEditError(
       "Document text blocks must remain a JSON array.",
     )
+  if (values.length !== blocks.length)
+    throw new CanonicalEditError(
+      "Document text blocks cannot be added or removed; edit the existing blocks.",
+    )
   const content = blocks.map((part, index) => {
     const value: unknown = values[index]
     if (typeof value !== "string")

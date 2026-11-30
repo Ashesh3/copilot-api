@@ -750,20 +750,22 @@ describe("editable Responses hosted web records", () => {
       query: "new query 1",
       queries: ["new query 1", "new query 2"],
     })
-    // Inventing a new object key or changing type still fails.
-    expect(() =>
-      patch(body, view, [
-        {
-          op: "replace",
-          id: "out-0",
-          toolName: "web_search",
-          toolArguments: JSON.stringify({
-            type: "open_page",
-            query: "new query 1",
-            queries: ["new query 1"],
-          }),
-        },
-      ]),
-    ).toThrow(CanonicalEditError)
+    // Inventing a new object key, changing type, or changing the element
+    // type of the resized array still fails.
+    for (const action of [
+      { type: "open_page", query: "new query 1", queries: ["new query 1"] },
+      { type: "search", query: "new query 1", queries: [42] },
+    ]) {
+      expect(() =>
+        patch(body, view, [
+          {
+            op: "replace",
+            id: "out-0",
+            toolName: "web_search",
+            toolArguments: JSON.stringify(action),
+          },
+        ]),
+      ).toThrow(CanonicalEditError)
+    }
   })
 })
