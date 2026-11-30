@@ -905,7 +905,10 @@ keeping the original wire types, IDs and replay state. Custom tool text uses
 an editable JSON `input` wrapper; it is written back as native text, not
 converted into a function call. Known native shell, patch and computer actions
 also retain their original wrappers. Native structured edits preserve JSON
-keys, array shape and value types; protected fields cannot be changed through
+keys, `type` fields and value types; only non-empty arrays whose entries all
+share one string, number or boolean type (and hold no protected placeholders)
+may change length, with entries of that type, while other arrays keep their
+length. Protected fields cannot be changed through
 those projections. Unrecognized native variants remain read-only rather than
 being rebuilt into a different tool type. Any model the Chat Completions route can serve is available,
 including Copilot models reached only through the Responses or Messages APIs.

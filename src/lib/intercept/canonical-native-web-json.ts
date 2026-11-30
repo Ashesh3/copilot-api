@@ -144,6 +144,30 @@ function rejectStructure(): never {
   )
 }
 
+type PrimitiveKind = "string" | "number" | "boolean"
+
+function plainPrimitiveOf(item: unknown, kind: PrimitiveKind): boolean {
+  return (
+    typeof item === kind
+    && (typeof item !== "string" || !item.startsWith(PROTECTED_PREFIX))
+  )
+}
+
+/**
+ * The primitive type shared by every element of a non-empty, placeholder-free
+ * array. Such arrays (e.g. `queries: string[]` in a web_search action) carry no
+ * protected structure, so entries of that same type may be added or removed.
+ * Empty, mixed, and object arrays return undefined and keep their length.
+ */
+function uniformPrimitiveKind(
+  items: ReadonlyArray<unknown>,
+): PrimitiveKind | undefined {
+  const kind = typeof items[0]
+  if (kind !== "string" && kind !== "number" && kind !== "boolean")
+    return undefined
+  return items.every((item) => plainPrimitiveOf(item, kind)) ? kind : undefined
+}
+
 /** Restore protected values only at their original paths and with exact markers. */
 export function restoreNativeWebJson(
   original: unknown,
@@ -156,6 +180,23 @@ export function restoreNativeWebJson(
   } catch {
     throw new CanonicalEditError(
       "Native web result or input is not valid JSON.",
+    )
+  }
+  const restoreArray = (
+    before: ReadonlyArray<unknown>,
+    after: unknown,
+    path: JsonPath,
+  ): unknown => {
+    if (!Array.isArray(after)) rejectStructure()
+    const kind = uniformPrimitiveKind(before)
+    if (kind) {
+      if (!after.every((item) => plainPrimitiveOf(item, kind)))
+        rejectStructure()
+      return after
+    }
+    if (after.length !== before.length) rejectStructure()
+    return before.map((child, index) =>
+      restore(child, after[index], [...path, index]),
     )
   }
   const restore = (
@@ -171,13 +212,7 @@ export function restoreNativeWebJson(
       }
       return before
     }
-    if (Array.isArray(before)) {
-      if (!Array.isArray(after) || after.length !== before.length)
-        rejectStructure()
-      return before.map((child, index) =>
-        restore(child, after[index], [...path, index]),
-      )
-    }
+    if (Array.isArray(before)) return restoreArray(before, after, path)
     if (isRecord(before)) {
       if (
         !isRecord(after)

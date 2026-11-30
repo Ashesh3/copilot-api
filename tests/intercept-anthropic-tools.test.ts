@@ -380,6 +380,34 @@ describe("Anthropic structured tools and documents", () => {
     }
   })
 
+  test("multi-block plaintext documents reject added or removed blocks", () => {
+    const document = {
+      type: "document",
+      source: {
+        type: "content",
+        content: [
+          { type: "text", text: "First block" },
+          { type: "text", text: "Second block" },
+        ],
+      },
+    }
+    const raw = request([document], "user")
+    const canonical = view(raw)
+    expect(canonical.items[0].content).toBe(
+      JSON.stringify(["First block", "Second block"], null, 2),
+    )
+    for (const [find, replace] of [
+      ['"Second block"', '"Second block",\n  "Third block"'],
+      ['"First block",\n  ', ""],
+    ]) {
+      expect(() =>
+        patch(raw, canonical, [
+          { op: "edit", id: canonical.items[0].id, find, replace },
+        ]),
+      ).toThrow("Document text blocks cannot be added or removed")
+    }
+  })
+
   test("non-plaintext and signed documents remain opaque", () => {
     for (const document of [
       { type: "document", source: { type: "base64", data: "BASE64-SECRET" } },
