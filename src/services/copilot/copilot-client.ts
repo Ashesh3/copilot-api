@@ -757,6 +757,7 @@ export async function copilotFetch(
       model: fetchOptions?.telemetry?.model,
       signal: init?.signal,
       reason: fetchOptions?.telemetry?.reason,
+      ownsWebTools: fetchOptions?.ownsWebTools,
     },
     async (body) =>
       await sendCopilotRequest(
@@ -772,6 +773,8 @@ interface CopilotFetchOptions {
   maxHttpRetryDelaySeconds?: number
   retryBudget?: RetryBudget
   telemetry?: CopilotTelemetryOptions
+  /** The gateway's own page reader, which needs Copilot's hosted web search. */
+  ownsWebTools?: boolean
 }
 
 // Keep the retry state machine in one scope so all resends share one budget.

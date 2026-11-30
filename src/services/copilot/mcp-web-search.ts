@@ -1,6 +1,7 @@
 import consola from "consola"
 import { createHash, randomUUID } from "node:crypto"
 
+import type { UpstreamSendReason } from "~/lib/routing-telemetry"
 import type { Account } from "~/lib/token-pool"
 
 import {
@@ -16,6 +17,10 @@ import {
 } from "~/lib/account-routing-selection"
 import { getAccountsService } from "~/lib/accounts-service"
 import { LocalHTTPError } from "~/lib/error"
+import {
+  interceptLogicalSend,
+  interceptUpstreamSend,
+} from "~/lib/intercept/upstream"
 import {
   getClientSessionId,
   setLastUsedRoutedAccountId,
@@ -90,6 +95,8 @@ interface McpFetchOptions {
   credentials: McpCredentials
   sessionId: string | null
   signal?: AbortSignal
+  /** The JSON-RPC body to send instead, as Intercept approved it. */
+  body?: string
 }
 
 export interface WebSearchExecutionOptions {
@@ -240,7 +247,7 @@ const mcpFetch = async (
     createCopilotTransportInit({
       method: "POST",
       headers: mcpHeaders(options.credentials, options.sessionId),
-      body: JSON.stringify(body),
+      body: options.body ?? JSON.stringify(body),
       signal: options.signal,
     }),
   )
@@ -417,32 +424,12 @@ const executeWebSearchTurn = async (
       id: randomUUID(),
     }
 
-    const response = await mcpFetch(request, {
+    const response = await sendSearchCall(request, {
       credentials,
       sessionId,
       signal,
     })
-
     if (!response.ok) {
-      // Session may have expired — invalidate and retry once
-      if (MCP_SESSION_RETRY_STATUSES.has(response.status)) {
-        consola.warn("MCP session expired, re-initializing")
-        invalidateSession(credentials, sessionId)
-        const newSessionId = await ensureSession(credentials)
-
-        const retryResponse = await mcpFetch(request, {
-          credentials,
-          sessionId: newSessionId,
-          signal,
-        })
-        if (!retryResponse.ok) {
-          const errorText = await retryResponse.text()
-          consola.error("MCP web_search retry failed:", errorText)
-          return `Web search failed: ${retryResponse.status}`
-        }
-        return parseSearchResponse(await parseResponseBody(retryResponse))
-      }
-
       const errorText = await response.text()
       consola.error("MCP web_search failed:", errorText)
       return `Web search failed: ${response.status}`
@@ -463,6 +450,45 @@ const executeWebSearchTurn = async (
     mcpSessions.clear()
     return `Web search failed: ${message}`
   }
+}
+
+/**
+ * The search call goes through Intercept like an inference request, so the
+ * operator can hold its query and its results. An expired session is renewed
+ * once; the retry carries the decision made on the query.
+ */
+async function sendSearchCall(
+  request: JsonRpcRequest,
+  options: McpFetchOptions & { sessionId: string },
+): Promise<Response> {
+  const { credentials, signal } = options
+  const send = async (sessionId: string, reason: UpstreamSendReason) =>
+    await interceptUpstreamSend(
+      {
+        method: "POST",
+        path: MCP_PATH,
+        url: `${credentials.baseUrl}${MCP_PATH}`,
+        upstream: "copilot",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(request),
+        signal,
+        reason,
+      },
+      async (body) =>
+        await mcpFetch(request, { credentials, sessionId, signal, body }),
+    )
+  const { response } = await interceptLogicalSend(async () => {
+    const first = await send(options.sessionId, "initial")
+    if (first.ok || !MCP_SESSION_RETRY_STATUSES.has(first.status))
+      return { response: first }
+    consola.warn("MCP session expired, re-initializing")
+    await first.body?.cancel()
+    invalidateSession(credentials, options.sessionId)
+    return {
+      response: await send(await ensureSession(credentials), "token_refresh"),
+    }
+  })
+  return response
 }
 
 const parseSearchResponse = (json: unknown): string => {

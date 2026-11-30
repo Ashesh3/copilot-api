@@ -14,6 +14,7 @@ import {
   type SendOwner,
   type SentRequest,
 } from "./send-owner"
+import { withoutUpstreamWebTools } from "./upstream-web-tools"
 
 /**
  * Intercept sees individual upstream sends, but one logical request can be
@@ -42,6 +43,12 @@ export interface UpstreamSend {
   model?: string
   signal?: AbortSignal | null
   reason?: UpstreamSendReason
+  /**
+   * The gateway's own web tool call, such as its hosted page reader, whose
+   * server-side web tools are the point of the request. It is held like any
+   * other request, with those tools kept.
+   */
+  ownsWebTools?: boolean
 }
 
 type TextSend = UpstreamSend & { body: string }
@@ -154,9 +161,44 @@ async function bodyToSend(
   return { body: outcome.body, snapshot: outcome.requestSnapshot }
 }
 
-/** Whether upstream sends made now can be held by Intercept. */
-export function interceptsUpstream(): boolean {
-  return !isInterceptBypassed() && interceptEngine.isEnabled()
+/**
+ * Whether Intercept may hold a Copilot request to `path` with `payload`, or
+ * its response, so work it could not see must happen as sends it can.
+ */
+export function interceptMayHold(
+  path: string,
+  payload: { model?: unknown },
+): boolean {
+  if (isInterceptBypassed() || !interceptEngine.isEnabled()) return false
+  return interceptEngine.mayHold({
+    path,
+    upstream: "copilot",
+    model: typeof payload.model === "string" ? payload.model : undefined,
+    sessionId: getClientSessionId(),
+    headers: {},
+    requestBody: JSON.stringify(payload),
+  })
+}
+
+/**
+ * An upstream runs its own web tools inside one call, out of Intercept's
+ * sight, so traffic Intercept may hold goes without them. The gateway runs
+ * search itself in that case (see `createResponses`), as separate sends.
+ */
+function withoutUnseenWebTools(request: UpstreamSend, body: string): string {
+  if (request.ownsWebTools || !interceptEngine.isEnabled()) return body
+  const stripped = withoutUpstreamWebTools(body)
+  if (stripped === body) return body
+  const mayHold = interceptEngine.mayHold({
+    path: request.path,
+    upstream: request.upstream,
+    providerId: request.providerId,
+    model: extractModelFromBody(body) || request.model,
+    sessionId: getClientSessionId(),
+    headers: request.headers,
+    requestBody: body,
+  })
+  return mayHold ? stripped : body
 }
 
 /**
@@ -174,11 +216,16 @@ export async function interceptUpstreamSend(
   const owner = ownerStorage.getStore()
   const sent: SentRequest = { ...request }
   const { body: requestBody } = request
+  const outgoing =
+    typeof requestBody === "string" ?
+      withoutUnseenWebTools(request, requestBody)
+    : requestBody
+  sent.body = outgoing
   if (
-    typeof requestBody === "string"
+    typeof outgoing === "string"
     && (owner?.decision || interceptEngine.isEnabled())
   ) {
-    const decided = await bodyToSend(owner, { ...request, body: requestBody })
+    const decided = await bodyToSend(owner, { ...request, body: outgoing })
     sent.body = decided.body
     sent.snapshot = decided.snapshot
   }

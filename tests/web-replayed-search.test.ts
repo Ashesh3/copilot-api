@@ -118,11 +118,11 @@ async function collect(result: WebResponse): Promise<Array<JsonRecord>> {
   return output
 }
 
-/** Answer upstream rounds in turn, as Copilot would for a native Codex turn. */
+/** Answer upstream rounds in turn, as Copilot would for a Codex turn. */
 function run(
   source: JsonRecord,
   rounds: Array<Array<JsonRecord>>,
-  options: { stream: boolean; replayable?: boolean },
+  options: { stream: boolean; intercepted?: boolean; native?: boolean },
 ): { sent: Array<JsonRecord>; result: Promise<WebResponse> } {
   const sent: Array<JsonRecord> = []
   const result = runWithWebTools(
@@ -130,8 +130,8 @@ function run(
     () =>
       runManagedWebRequest({
         protocol: "responses",
-        nativeResponses: true,
-        replayableSearch: options.replayable ?? true,
+        nativeResponses: options.native ?? true,
+        gatewaySearch: options.intercepted ?? true,
         payload: source,
         send: async (body) => {
           sent.push(body)
@@ -276,11 +276,47 @@ describe("hosted search answered by the gateway while Intercept is on", () => {
     const source = payload()
     const { sent, result } = run(source, [[answer]], {
       stream: false,
-      replayable: false,
+      intercepted: false,
     })
     await result
 
     expect(sent[0].tools).toEqual(source.tools)
+  })
+
+  test("a structured-output request still searches through the gateway", async () => {
+    const source = payload({
+      text: { format: { type: "json_schema", name: "report", schema: {} } },
+    })
+    const { sent, result } = run(source, [[search], [answer]], {
+      stream: false,
+    })
+    await result
+
+    const tools = sent[0].tools as Array<JsonRecord>
+    expect(tools.some((tool) => tool.type === "web_search")).toBe(false)
+    expect(sent).toHaveLength(2)
+  })
+
+  test("a translated client's search runs in the gateway as private rounds", async () => {
+    const source = {
+      model: "gpt-fixture",
+      input: [user],
+      tools: [{ type: "web_search" }],
+    }
+    const { sent, result } = run(source, [[search], [answer]], {
+      stream: false,
+      native: false,
+    })
+    const response = (await result) as JsonRecord
+
+    expect((sent[0].tools as Array<JsonRecord>)[0]).toMatchObject({
+      type: "function",
+      name: "web_search",
+    })
+    expect((sent[1].input as Array<JsonRecord>).at(-1)).toEqual(searchOutput)
+    expect(
+      (response.output as Array<JsonRecord>).map((item) => item.type),
+    ).toEqual(["message"])
   })
 
   test("a native Responses request replays the searches its history holds", async () => {

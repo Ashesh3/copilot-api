@@ -9,7 +9,7 @@ import { getReasoningEffortForModel } from "~/lib/config"
 import { HTTPError } from "~/lib/error"
 import {
   interceptLogicalSend,
-  interceptsUpstream,
+  interceptMayHold,
 } from "~/lib/intercept/upstream"
 import {
   getModelReasoningConfig,
@@ -585,8 +585,9 @@ export const createResponses = async (
     protocol: "responses",
     nativeResponses: options.nativeResponses,
     // Copilot runs hosted search inside one upstream call, out of Intercept's
-    // reach; while Intercept is on, the gateway runs each search as a round.
-    replayableSearch: options.nativeResponses === true && interceptsUpstream(),
+    // reach; while Intercept may hold this traffic, the gateway runs each
+    // search as its own round.
+    gatewaySearch: interceptMayHold("/responses", payload),
     payload,
     disabled: options.compaction || isResponsesCompactionRequest(payload),
     accountId: pinnedOptions.routedAccountPin.accountId,

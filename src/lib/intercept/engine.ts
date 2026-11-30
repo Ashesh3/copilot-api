@@ -280,6 +280,18 @@ export class InterceptEngine {
     return this.config.enabled
   }
 
+  /**
+   * Whether the filters may hold this traffic's request or its response, so
+   * work that would otherwise happen out of Intercept's sight must not.
+   */
+  mayHold(context: Omit<InterceptMatchContext, "phase">): boolean {
+    if (isInterceptBypassed() || !this.config.enabled) return false
+    return (
+      shouldIntercept(this.config, { ...context, phase: "request" })
+      || responseMayMatch(this.config, { ...context, phase: "response" })
+    )
+  }
+
   getConfig(): InterceptConfig {
     return cloneConfig(this.config)
   }

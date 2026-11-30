@@ -209,6 +209,7 @@ export async function executeHostedPageRead(
           provider: "GitHub Copilot",
           reason: "initial",
         },
+        ownsWebTools: true,
       },
     )
     if (!response.ok) {

@@ -57,11 +57,12 @@ export interface ManagedWebRequest {
   disabled?: boolean
   nativeResponses?: boolean
   /**
-   * Answer hosted search in the gateway for a native Responses client, which
-   * keeps each answer as a replayable `web_search_call`. Used while Intercept
-   * holds upstream traffic, so every search is its own held round.
+   * Intercept may hold this traffic, so hosted search runs in the gateway, as
+   * its own rounds, instead of inside one upstream call Intercept cannot
+   * see. Native Responses clients keep each answer as a replayable
+   * `web_search_call`.
    */
-  replayableSearch?: boolean
+  gatewaySearch?: boolean
   accountId?: number
   /**
    * Receives every buffered round the loop answers privately, in order. The
@@ -179,7 +180,7 @@ export async function runManagedWebRequest(
       options.disabled
       || !modelAllowsWebTools(options.payload.model, options.accountId),
     hostedDefault: shouldUseHostedDefault(options),
-    replayableSearch: options.replayableSearch,
+    gatewaySearch: options.gatewaySearch,
   })
   if (prepared.managed.size === 0)
     return await options.send(prepared.payload, prepared.managed, () => {})

@@ -168,11 +168,13 @@ parse, or cache them, and has no local-fetch fallback.**
   so later turns lose the search results and the reasoning that followed them.
   Hosted `web_search` offered without client tools runs through the gateway
   there, instead of reaching the client as a function call it cannot run.
-- While Intercept is on, native Responses requests get the same treatment:
+- While Intercept may hold a request (Intercept on and the filters can match
+  it or its response), every Responses request gets the same treatment:
   hosted `web_search`, declared by the client or added by default, becomes a
   gateway-run `web_search` function, so each search is its own upstream round
-  that Intercept can hold. The client sees a replayable `web_search_call` per
-  search, and rounds after a search may still hand off to client tools.
+  that Intercept can hold. A native Responses client sees a replayable
+  `web_search_call` per search, and rounds after a search may still hand off
+  to client tools; a translated client sees only the final answer.
   Native Responses restores replayed state from either route as the
   `function_call` and `function_call_output` the model saw.
 - Factory Droid's own `WebSearch` and `FetchUrl` tools run through the gateway
@@ -903,14 +905,28 @@ required, so set `COPILOT_ADMIN_ORIGIN` behind a proxy) and polls while it is
 disconnected. A reverse proxy must pass WebSocket upgrades for that path; the
 nginx public-domain template has a location for it.
 
-Copilot runs a native Responses request's hosted `web_search` inside that one
-upstream call, so its searches and the pages it opens never pass through the
-gateway. While Intercept is on, the gateway runs those searches itself instead
-(see [GitHub-hosted web search](#github-hosted-web-search-and-page-reading)):
-the response carrying the model's search call (its query or URL), the
-GitHub-hosted page read for a URL, and the next request carrying the result
-are each held separately, so the search and the text the model reads can be
-edited before it answers. Each search adds an upstream round trip.
+Copilot runs a hosted `web_search` inside the one upstream call that declares
+it, so its searches and the pages it opens never pass through the gateway.
+While Intercept may hold a request or its response (it is on and the filters
+can match), no web search or page read happens out of its sight:
+
+- The gateway runs hosted search itself (see
+  [GitHub-hosted web search](#github-hosted-web-search-and-page-reading)).
+  The response carrying the model's search call (its query or URL), the
+  GitHub-hosted page read for a URL, the Copilot MCP search call for a query,
+  and the next request carrying the result are each held separately. The
+  search, its results, and the text the model reads can all be edited before
+  the model answers. Each search adds an upstream round trip.
+- A web tool an upstream would still run inside its own call (Responses
+  `web_search`, Anthropic `web_search_*` and `web_fetch_*` server tools,
+  Chat `web_search_options`) is removed from the request, with any tool choice
+  that forced it. The gateway's page reader, itself a held request, is the
+  only request that keeps Copilot's hosted search.
+- Each step is matched by the filters on its own. A session filter covers
+  every step of a client's request. A model filter sees the model each step
+  calls: the page read calls a GitHub reader model and the MCP search names
+  none, but the request that carries their result to the filtered model is
+  held.
 
 AI Assist sends a selected model a system prompt, the operator's user message,
 and a structured view of the held item: message text, tool calls, and tool

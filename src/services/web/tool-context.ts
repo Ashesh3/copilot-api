@@ -349,10 +349,10 @@ interface WebPreparationOptions {
   hostedDefault?: boolean
   nativeResponses?: boolean
   /**
-   * The gateway answers hosted search itself instead of Copilot, for a native
-   * Responses client that keeps each answer as a replayable `web_search_call`.
+   * Intercept may hold this traffic: the gateway answers hosted search itself
+   * instead of the upstream, one round per search, so Intercept sees each.
    */
-  replayableSearch?: boolean
+  gatewaySearch?: boolean
 }
 
 function allowsManagedCombination(
@@ -458,18 +458,18 @@ class ManagedDeclarations {
   private readonly names: Set<string>
   private readonly active: WebToolsContext
   private readonly protocol: WebProtocol
-  private readonly replayable: boolean
+  private readonly gatewaySearch: boolean
 
   constructor(options: {
     active: WebToolsContext
     protocol: WebProtocol
-    replayable: boolean
+    gatewaySearch: boolean
     nativeHosted: boolean
     tools: ReadonlyArray<Record<string, unknown>>
   }) {
     this.active = options.active
     this.protocol = options.protocol
-    this.replayable = options.replayable
+    this.gatewaySearch = options.gatewaySearch
     if (options.nativeHosted) this.kinds.add("search")
     this.names = new Set([
       ...options.active.callerNames,
@@ -488,7 +488,7 @@ class ManagedDeclarations {
     const hostedSearch = /^web_search(?:_[a-z\d]+)*$/.test(type)
     // Native hosted tools are selected by type, not the function-name space.
     if (protocol === "responses" && hostedSearch) {
-      if (!this.replayable) {
+      if (!this.gatewaySearch) {
         this.kinds.add("search")
         return tool
       }
@@ -525,7 +525,7 @@ class ManagedDeclarations {
   /** The search declaration to add when no client declaration provides one. */
   defaults(hostedDefault: boolean): Array<Record<string, unknown>> {
     if (this.kinds.has("search")) return []
-    if (hostedDefault && !this.replayable) return [{ type: "web_search" }]
+    if (hostedDefault && !this.gatewaySearch) return [{ type: "web_search" }]
     const [preferred, tool] = defaultManagedTool(this.active)
     const name = availableName(preferred, this.names)
     this.managed.set(name, tool)
@@ -557,6 +557,22 @@ class ManagedDeclarations {
   }
 }
 
+/**
+ * Whether the gateway runs hosted search itself (Intercept may hold the
+ * traffic), and whether the client keeps those searches in its own history.
+ */
+function gatewaySearchMode(
+  protocol: WebProtocol,
+  options: WebPreparationOptions,
+): { gatewaySearch: boolean; replayable: boolean } {
+  const gatewaySearch =
+    options.gatewaySearch === true && protocol === "responses"
+  return {
+    gatewaySearch,
+    replayable: gatewaySearch && options.nativeResponses === true,
+  }
+}
+
 export function prepareManagedWebTools(
   source: Record<string, unknown>,
   protocol: WebProtocol,
@@ -576,10 +592,7 @@ export function prepareManagedWebTools(
   if (droid) return droid
   const hostedDefault = offersHostedDefault(protocol, options, active)
   const nativeHosted = usesHostedSearch(source, protocol)
-  const replayable =
-    options.replayableSearch === true
-    && options.nativeResponses === true
-    && protocol === "responses"
+  const { gatewaySearch, replayable } = gatewaySearchMode(protocol, options)
   // Stateless translated protocols cannot replay hidden search results after a
   // client-tool handoff. Do not introduce this unsupported combination by default.
   if (
@@ -590,7 +603,10 @@ export function prepareManagedWebTools(
     )
   )
     return unchanged
-  if (!active.enabled || !allowsDefaults(source)) return unchanged
+  // Under Intercept a declared hosted search still runs in the gateway even
+  // where no default tools are added.
+  const defaultsAllowed = active.enabled && allowsDefaults(source)
+  if (!defaultsAllowed && (!gatewaySearch || !nativeHosted)) return unchanged
   const payload = structuredClone(source) as PreparedManagedWebTools["payload"]
   const tools =
     Array.isArray(payload.tools) ?
@@ -599,14 +615,15 @@ export function prepareManagedWebTools(
   const declarations = new ManagedDeclarations({
     active,
     protocol,
-    replayable,
+    gatewaySearch,
     nativeHosted,
     tools,
   })
   payload.tools = tools.map((tool) => declarations.declare(tool))
   if (payload.tool_choice !== undefined)
     payload.tool_choice = declarations.toolChoice(payload.tool_choice)
-  payload.tools.push(...declarations.defaults(hostedDefault))
+  if (defaultsAllowed)
+    payload.tools.push(...declarations.defaults(hostedDefault))
   return {
     payload,
     managed: declarations.managed,
