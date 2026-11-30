@@ -602,10 +602,11 @@ test("no correction is requested once the run is aborted", async () => {
   expect(prompts).toHaveLength(1)
 })
 
-test("a reused change that no longer writes back is reviewed afresh", async () => {
+test("only the reused change that no longer writes back is reviewed again", async () => {
   const cache = new AssistantSessionCache()
   const later = held()
-  // The same call before its results arrived: no result item yet.
+  const selection = config(["web_search_call", "tool_call"])
+  // The same turn before the search results arrived: no result item yet.
   const body = JSON.stringify({
     model: "client-model",
     input: [
@@ -614,6 +615,13 @@ test("a reused change that no longer writes back is reviewed afresh", async () =
         id: "ws_types",
         status: "completed",
         action: { type: "search", query: "native-query-only" },
+      },
+      {
+        type: "function_call",
+        id: "fc_types",
+        call_id: "call_types",
+        name: "read_plain",
+        arguments: '{"path":"function-only"}',
       },
     ],
   })
@@ -627,30 +635,49 @@ test("a reused change that no longer writes back is reviewed afresh", async () =
       body,
     }),
   }
+  const call = earlier.canonical.items[1].id
+  const redact = { op: "edit", id: call, find: "only", replace: "redacted" }
   replies.push(
     JSON.stringify({
-      summary: "Dropped the call.",
-      operations: [{ op: "delete", id: "in-0" }],
+      summary: "Dropped the search, redacted the path.",
+      operations: [{ op: "delete", id: "in-0" }, redact],
     }),
   )
-  const first = await runInterceptAssistant({
-    item: earlier,
-    config: config(["web_search_call"]),
-    cache,
-  })
-  expect(first.operations).toEqual([{ op: "delete", id: "in-0" }])
+  await runInterceptAssistant({ item: earlier, config: selection, cache })
 
-  // Deleting the call now also drops its unselected result, so the cached
-  // deletion cannot apply; the model sees the call again instead.
+  // Deleting the call now also drops its unselected result, so only that
+  // cached deletion is stale: the model sees the call again, and the
+  // function call's redaction is still reused.
   const second = await runInterceptAssistant({
     item: later,
-    config: config(["web_search_call"]),
+    config: selection,
     cache,
   })
   expect(prompts).toHaveLength(2)
   expect(prompts[1]).toContain("native-query-only")
-  expect(second.reusedItemCount).toBe(0)
-  expect(second.operations).toEqual([])
+  expect(prompts[1]).not.toContain("function-only")
+  expect(second.reusedItemCount).toBe(1)
+  expect(second.previewBody).toContain("function-redacted")
+  expect(second.previewBody).toContain("native-query-only")
+})
+
+test("a long rejected reply is replayed whole for its correction", async () => {
+  replies.push(
+    JSON.stringify({
+      summary: "Long.",
+      operations: [
+        { op: "delete", id: "in-0", reason: "x".repeat(20_000) },
+        { op: "delete", id: "in-9", reason: "tail-marker" },
+      ],
+    }),
+  )
+  await runInterceptAssistant({
+    item: held(),
+    config: config(["web_search_call"]),
+  })
+  expect(prompts).toHaveLength(2)
+  expect(prompts[1]).toContain("Unknown item id in-9")
+  expect(prompts[1]).toContain("tail-marker")
 })
 
 function documentPrompt(content: Array<unknown>): string {

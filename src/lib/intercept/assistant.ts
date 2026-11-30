@@ -4,7 +4,6 @@ import type {
   AssistantDiffOp,
   AssistantSuggestion,
   CanonicalItem,
-  CanonicalView,
   InterceptAssistantConfig,
   InterceptPendingItem,
 } from "./types"
@@ -17,12 +16,17 @@ import {
 } from "./assistant-cache"
 import { type AssistantTurn, invokeAssistantModel } from "./assistant-model"
 import {
+  type AssistantPlan,
+  type AssistantPreview,
+  planAssistantRun,
+  planNotes,
+} from "./assistant-plan"
+import {
   ASSISTANT_RESPONSE_CONTRACT,
   assistantReplySchema,
   buildCorrectionFeedback,
   DEFAULT_ASSISTANT_SYSTEM_PROMPT,
   formatBadReplyError,
-  rejectedReplyText,
 } from "./assistant-prompt"
 import {
   applyCanonicalDiffOps,
@@ -35,9 +39,7 @@ import {
 import {
   isAssistantMessageTypeSelected,
   selectedAssistantInsertionKinds,
-  selectedAssistantMessageTypes,
 } from "./message-types"
-import { INTERCEPT_ASSISTANT_KINDS } from "./types"
 
 /** Operations that cannot be applied to the item they were written for. */
 export class AssistantDiffError extends Error {}
@@ -481,133 +483,6 @@ export function assistantRunScope(
   })
 }
 
-interface AssistantPlan {
-  /** Cache key per item id. */
-  keys: Map<string, string>
-  /** Earlier results for items handled before, addressed to this item. */
-  reused: Array<AssistantDiffOp>
-  /** Of those, the items inserted at the very start. */
-  reusedStart: Array<AssistantDiffOp>
-  /** Whether the start insertions of this conversation are known. */
-  startKnown: boolean
-  reusedItemCount: number
-  /** Items of the selected types the model has not handled yet. */
-  fresh: Array<CanonicalItem>
-  /** Items left out because their type is not selected. */
-  otherKinds: number
-  /** Read-only request items to show a response's model. */
-  context: Array<CanonicalItem>
-  /** Cache key per context item id. */
-  contextKeys: Map<string, string>
-}
-
-function planContext(
-  plan: AssistantPlan,
-  options: { item: InterceptPendingItem; config: InterceptAssistantConfig },
-  memory: { cache?: AssistantSessionCache; scope?: string },
-): void {
-  const context = options.item.requestContext?.canonical.items ?? []
-  const keys = itemCacheKeys(context)
-  const { cache, scope } = memory
-  for (const [index, entry] of context.entries()) {
-    if (!isAssistantMessageTypeSelected(entry, options.config)) continue
-    const key = keys[index]
-    const seen =
-      cache && scope && !entry.opaque ?
-        cache.wasShown(scope, key)
-        || cache.lookup(scope, key, null) !== undefined
-      : false
-    if (seen) continue
-    plan.context.push(entry)
-    plan.contextKeys.set(entry.id, key)
-  }
-}
-
-function planAssistantRun(
-  options: RunInterceptAssistantOptions,
-  scope: string | undefined,
-): AssistantPlan {
-  const { item } = options
-  const cache = options.fresh || !scope ? undefined : options.cache
-  const items = item.canonical.items
-  const keys = itemCacheKeys(items)
-  const plan: AssistantPlan = {
-    keys: new Map(items.map((entry, index) => [entry.id, keys[index]])),
-    reused: [],
-    reusedStart: [],
-    startKnown: false,
-    reusedItemCount: 0,
-    fresh: [],
-    otherKinds: 0,
-    context: [],
-    contextKeys: new Map(),
-  }
-  // Read-only nodes show only a placeholder, so two different images would
-  // share a key: they are always reviewed afresh.
-  const selected = items.flatMap((entry, index) => {
-    if (isAssistantMessageTypeSelected(entry, options.config))
-      return [{ entry, key: keys[index] }]
-    plan.otherKinds += 1
-    return []
-  })
-  const earlier = selected.map(({ entry, key }) =>
-    scope && !entry.opaque ? cache?.lookup(scope, key, entry.id) : undefined,
-  )
-  // A model-run result is reused only with the start insertions decided
-  // alongside it: without that record (since removed, or its write failed)
-  // the item is reviewed again. Results seeded from accepted responses had
-  // no start insertions decided with them, so they are always kept.
-  const start = scope ? cache?.lookup(scope, START_KEY, null) : undefined
-  plan.startKnown = start !== undefined
-  for (const [index, { entry }] of selected.entries()) {
-    const decision = earlier[index]
-    if (!decision || (!decision.seeded && !start)) {
-      plan.fresh.push(entry)
-      continue
-    }
-    plan.reusedItemCount += 1
-    plan.reused.push(...decision.operations)
-  }
-  if (start && plan.reusedItemCount > 0) {
-    plan.reusedStart = start.operations
-    plan.reused.unshift(...start.operations)
-  }
-  planContext(plan, { item, config: options.config }, { cache, scope })
-  return plan
-}
-
-function planNotes(
-  plan: AssistantPlan,
-  config: InterceptAssistantConfig,
-): Array<string> {
-  const notes: Array<string> = []
-  if (plan.reusedItemCount > 0) {
-    // Without known start insertions the model may still add some.
-    const start =
-      plan.startKnown ? " Do not insert at the very start again." : ""
-    notes.push(
-      `(${plan.reusedItemCount} items handled earlier in this session are not shown; their changes are kept.${start})`,
-    )
-  }
-  if (plan.otherKinds > 0) {
-    notes.push(`(${plan.otherKinds} items of other kinds are not shown.)`)
-  }
-  const kinds = selectedAssistantInsertionKinds(config)
-  if (config.messageTypes !== undefined) {
-    notes.push(
-      `Only the selected message types are targeted: ${selectedAssistantMessageTypes(config).join(", ")}. Native projections keep their listed canonical kind.`,
-    )
-  }
-  if (kinds.length < INTERCEPT_ASSISTANT_KINDS.length) {
-    notes.push(
-      kinds.length > 0 ?
-        `New insertions may only use these generic kinds: ${kinds.join(", ")}. Edits and deletions address the selected TARGET ITEMS.`
-      : "Edit or delete selected existing TARGET ITEMS only; no new insertions are permitted for the current selection.",
-    )
-  }
-  return notes
-}
-
 function checkInsertKinds(
   operations: ReadonlyArray<AssistantDiffOp>,
   kinds: ReadonlyArray<string>,
@@ -653,11 +528,6 @@ function isRecoverable(
   )
 }
 
-interface AssistantPreview {
-  previewBody: string | null
-  previewCanonical: CanonicalView | null
-}
-
 interface ModelAnswer {
   model: string
   summary: string
@@ -689,8 +559,16 @@ async function askModel(
     context: plan.context,
     notes: planNotes(plan, config),
   })
-  // Only the latest rejected reply and its feedback are replayed, so a retry
-  // is never more than a bounded margin larger than the first prompt.
+  // Items whose earlier result no longer applies have lost it; unless the
+  // model reviews them again, their earlier changes would silently vanish.
+  const unseen = plan.redo.filter((id) => !prompt.targets.has(id))
+  if (unseen.length > 0) {
+    throw new AssistantDiffError(
+      `Earlier AI Assist results for ${unseen.join(", ")} no longer apply, and those items do not fit in the prompt to be reviewed again. Use Run without cache.`,
+    )
+  }
+  // Only the latest rejected reply and its feedback are replayed, so retries
+  // do not accumulate; that reply is whole, since its replacement must be.
   let history: ReadonlyArray<AssistantTurn> = []
   const effort =
     config.reasoningEffort === "default" ? undefined : config.reasoningEffort
@@ -733,7 +611,7 @@ async function askModel(
         )
       }
       history = [
-        { role: "assistant", content: rejectedReplyText(reply.content) },
+        { role: "assistant", content: reply.content.trim() || "(empty)" },
         { role: "user", content: buildCorrectionFeedback(error.message) },
       ]
     }
@@ -840,20 +718,20 @@ export function previewAssistantChanges(
   return { previewBody, previewCanonical }
 }
 
-/** The reused changes alone, previewed; undefined when they no longer apply. */
-function previewReused(
+/** `operations` previewed; undefined when they do not apply to `item`. */
+function previewApplicable(
   item: InterceptPendingItem,
-  plan: AssistantPlan,
+  operations: ReadonlyArray<AssistantDiffOp>,
   config: InterceptAssistantConfig,
 ): AssistantPreview | undefined {
   try {
-    validateDiffOps(item.canonical.items, plan.reused)
+    validateDiffOps(item.canonical.items, operations)
     validateAssistantMessageTypeOperations(
       item.canonical.items,
-      plan.reused,
+      operations,
       config,
     )
-    return previewAssistantChanges(item, plan.reused, config)
+    return previewAssistantChanges(item, operations, config)
   } catch (error) {
     if (isRecoverable(error)) return undefined
     throw error
@@ -876,14 +754,15 @@ export async function runInterceptAssistant(
     )
   }
   const scope = assistantRunScope(options)
-  let plan = planAssistantRun(options, scope)
-  // The model never sees reused changes, so it could not correct them: when
-  // they no longer apply on their own, every item is reviewed afresh.
-  let written = previewReused(item, plan, options.config)
-  if (!written) {
-    plan = planAssistantRun({ ...options, fresh: true }, scope)
-    written = { previewBody: null, previewCanonical: null }
+  const plan = planAssistantRun(options, scope, (operations) =>
+    previewApplicable(item, operations, options.config),
+  )
+  if (!plan.preview) {
+    throw new AssistantDiffError(
+      "Earlier AI Assist results for this conversation no longer apply together. Use Run without cache.",
+    )
   }
+  let written = plan.preview
 
   let model = runModel(options)
   let summary =
