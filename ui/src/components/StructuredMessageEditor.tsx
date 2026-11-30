@@ -65,6 +65,8 @@ const OVERSCAN = 4
 const ROW_CHROME_PX = 64
 const LINE_PX = 21
 const WRAP_CHARS = 110
+/** Frames a find jump waits for its row to render before giving up on the text. */
+const REVEAL_FRAMES = 30
 
 function roleForKind(kind: CanonicalItemKind): string {
   if (kind === "tool_call" || kind === "thinking") return "assistant"
@@ -124,6 +126,51 @@ function searchText(item: CanonicalItem): string {
     lowered.set(item, text)
   }
   return text
+}
+
+/** Height a text area gives its first `length` characters, wrapped as it wraps them. */
+function textHeight(area: HTMLTextAreaElement, length: number): number {
+  const probe = area.cloneNode() as HTMLTextAreaElement
+  probe.removeAttribute("id")
+  probe.value = area.value.slice(0, length)
+  Object.assign(probe.style, {
+    position: "absolute",
+    visibility: "hidden",
+    height: "0",
+    minHeight: "0",
+    width: getComputedStyle(area).width,
+  })
+  area.after(probe)
+  const height = probe.scrollHeight
+  probe.remove()
+  return height
+}
+
+/**
+ * Bring the first `needle` match in a rendered row into view: scrolled to and
+ * selected inside its text area, or, for read-only text, by scrolling the list.
+ */
+function revealText(scroller: HTMLElement, row: Element, needle: string) {
+  const area = row.querySelector("textarea")
+  if (area) {
+    const at = area.value.toLowerCase().indexOf(needle)
+    if (at === -1) return
+    area.setSelectionRange(at, Math.min(at + needle.length, area.value.length))
+    area.scrollTop = Math.max(0, textHeight(area, at) - area.clientHeight / 2)
+    return
+  }
+  const node = row.querySelector(".intercept-message-text")?.firstChild
+  const text = node?.textContent
+  if (!node || node.nodeType !== Node.TEXT_NODE || !text) return
+  const at = text.toLowerCase().indexOf(needle)
+  if (at === -1) return
+  const range = document.createRange()
+  range.setStart(node, Math.min(at, text.length))
+  range.setEnd(node, Math.min(at + needle.length, text.length))
+  const match = range.getBoundingClientRect()
+  const view = scroller.getBoundingClientRect()
+  if (match.top >= view.top && match.bottom <= view.bottom) return
+  scroller.scrollTop += match.top - view.top - scroller.clientHeight / 3
 }
 
 function MessageText({ item }: { item: CanonicalItem }) {
@@ -386,19 +433,38 @@ export function StructuredMessageEditor({
     matches.length > 0 ? Math.min(cursor, matches.length - 1) : -1
   const currentMatch = matchIndex === -1 ? undefined : matches[matchIndex]
 
-  // Scroll only after the operator searches or steps through matches, never
-  // because an edit moved the matches.
+  // Jump to a match's row, then, once it renders, to the matching text in it.
+  const revealFrame = useRef(0)
+  useEffect(() => () => cancelAnimationFrame(revealFrame.current), [])
+  const jumpTo = (index: number, find: string) => {
+    virtualizer.scrollToIndex(index, { align: "start" })
+    cancelAnimationFrame(revealFrame.current)
+    let frames = 0
+    const reveal = () => {
+      const scroller = scrollRef.current
+      const row = scroller?.querySelector(`[data-index="${index}"]`)
+      if (scroller && row) revealText(scroller, row, find)
+      else if (++frames < REVEAL_FRAMES)
+        revealFrame.current = requestAnimationFrame(reveal)
+    }
+    revealFrame.current = requestAnimationFrame(reveal)
+  }
+
+  // A new search jumps to its first match once the render has found it; never
+  // an edit that moved the matches.
   const pendingJump = useRef(false)
   useEffect(() => {
     if (!pendingJump.current) return
     pendingJump.current = false
-    if (currentMatch !== undefined)
-      virtualizer.scrollToIndex(currentMatch, { align: "start" })
+    if (currentMatch !== undefined) jumpTo(currentMatch, needle)
   })
+  // Stepping jumps at once: with one match the cursor does not change, so no
+  // render would follow to do it.
   const step = (delta: number) => {
     if (matches.length === 0) return
-    pendingJump.current = true
-    setCursor((matchIndex + delta + matches.length) % matches.length)
+    const next = (matchIndex + delta + matches.length) % matches.length
+    setCursor(next)
+    jumpTo(matches[next], needle)
   }
 
   if (items.length === 0) {
@@ -470,11 +536,16 @@ export function StructuredMessageEditor({
           </RowActions>
         : null}
       </div>
-      <div ref={scrollRef} className="intercept-messages-scroll">
+      <div
+        ref={scrollRef}
+        className="intercept-messages-scroll"
+        role="region"
+        aria-label="Messages"
+        tabIndex={0}
+      >
         <div
           className="intercept-messages"
           role="list"
-          aria-label="Messages"
           style={{ height: virtualizer.getTotalSize() }}
         >
           {virtualizer.getVirtualItems().map((row) => {

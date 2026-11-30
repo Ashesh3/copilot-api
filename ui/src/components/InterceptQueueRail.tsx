@@ -158,8 +158,11 @@ export function InterceptQueueRail({
     items.length,
     Math.max(pageCount, selectedIndex + 1),
   )
+  const hasMore = shownCount < items.length
   const listRef = useRef<HTMLDivElement>(null)
   const moreRef = useRef<HTMLDivElement>(null)
+  // `hasMore` too: a live list that grows past a page mounts the sentinel
+  // without changing `shownCount`.
   useEffect(() => {
     const more = moreRef.current
     if (!more) return
@@ -172,7 +175,7 @@ export function InterceptQueueRail({
     )
     observer.observe(more)
     return () => observer.disconnect()
-  }, [shownCount, view])
+  }, [hasMore, shownCount, view])
 
   let emptyText = "Nothing has been intercepted yet."
   if (view === "pending") {
@@ -223,7 +226,7 @@ export function InterceptQueueRail({
             ))}
           </List>
         }
-        {shownCount < items.length ?
+        {hasMore ?
           <div ref={moreRef} className="intercept-rail-more">
             <Text type="supporting">
               Showing {shownCount} of {items.length}
