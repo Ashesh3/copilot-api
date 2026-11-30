@@ -13,6 +13,7 @@ import { adoptManagedWebSearchTool } from "~/services/web/tool-context"
 import {
   isReplayToolUse,
   managedWebSearchCall,
+  ReplayedRound,
 } from "~/services/web/web-search-replay"
 
 import { isAnthropicAssistantMessage } from "../messages/anthropic-types"
@@ -57,24 +58,17 @@ function appendAssistantBlock(
   messages.push({ role: "assistant", content: [block] })
 }
 
-/** Reasoning and assistant text can sit between the calls of one round. */
-function continuesAssistantTurn(item: Record<string, unknown>): boolean {
-  return (
-    item.type === "reasoning"
-    || ((item.type === undefined || item.type === "message")
-      && item.role === "assistant")
-  )
-}
-
 /**
  * Rebuilds replayed managed searches as the loop sent them: each call joins
  * the assistant turn that requested it, and the round's results form the
- * next user turn once its last call is replayed.
+ * next user turn once every item of the round is replayed, so the client
+ * calls of a round that handed them back share that turn.
  */
 export class ManagedWebSearchHistory {
   readonly toolNames = new Set<string>()
   private readonly messages: Array<AnthropicMessage>
   private readonly results: Array<AnthropicToolResultBlock> = []
+  private readonly round = new ReplayedRound()
 
   constructor(messages: Array<AnthropicMessage>) {
     this.messages = messages
@@ -85,15 +79,14 @@ export class ManagedWebSearchHistory {
     item: Record<string, unknown>,
     replay: ManagedWebSearchReplay | undefined,
   ): void {
-    if (replay ? replay.index > 0 : continuesAssistantTurn(item)) return
-    this.flush()
+    if (this.round.endsBefore(item, replay)) this.flush()
   }
 
   add(replay: ManagedWebSearchReplay): void {
     appendAssistantBlock(this.messages, structuredClone(replay.toolUse))
     this.results.push(structuredClone(replay.toolResult))
     this.toolNames.add(replay.toolUse.name)
-    if (replay.index === replay.count - 1) this.flush()
+    if (this.round.add(replay)) this.flush()
   }
 
   flush(): void {

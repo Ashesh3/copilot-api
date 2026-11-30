@@ -392,17 +392,28 @@ test("a gateway-run search keeps the declaration's cached-only access and domain
   expect(outside).toMatchObject({ isError: true })
   expect(outside.text).toContain("outside the domains")
   expect(requests).toHaveLength(0)
+
+  // The MCP search has no cached mode, so a query still searches live.
+  expect((await run("latest scanner rules")).text).toBe("MCP_SEARCH_ONLY")
 })
 
-test("a blocked domain is never opened", async () => {
-  const text = await executeWebSearch(
-    "Open https://docs.pages.test/guide",
-    undefined,
-    { limits: { blocked: ["pages.test"] } },
-  )
-  expect(text).toMatch(/^Web search error: .*outside the domains/)
-  expect(requests).toHaveLength(0)
-})
+test.each([
+  ["https://docs.pages.test/guide", "pages.test"],
+  ["https://docs.pages.test./guide", "pages.test"],
+  ["https://docs.pages.test/guide", "*.pages.test."],
+  ["https://bücher.test/guide", "bücher.test"],
+  ["https://xn--bcher-kva.test/guide", "https://BÜCHER.test/"],
+])(
+  "a blocked domain is never opened (%s, blocked %s)",
+  async (url, blocked) => {
+    const text = await executeWebSearch("Read the page", undefined, {
+      pageUrls: [url],
+      limits: { blocked: [blocked] },
+    })
+    expect(text).toMatch(/^Web search error: .*outside the domains/)
+    expect(requests).toHaveLength(0)
+  },
+)
 
 test.each([
   "no-action",

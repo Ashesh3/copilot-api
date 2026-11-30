@@ -161,7 +161,7 @@ export async function* finishReplayedStreamRound(
   }
   const visible =
     completed.length > 0 ?
-      withReplayedSearches(response, completed, { handoff: true })
+      withReplayedSearches(response, completed)
     : state.visibleResponse(response, [])
   yield* showRound(state, { response, visible, position, output })
   position.offset = 0
@@ -237,7 +237,7 @@ export async function completeReplayedBufferedRequest(
     if (completed.length === 0 || handsOff(response, completed)) {
       const visible =
         completed.length > 0 ?
-          withReplayedSearches(response, completed, { handoff: true })
+          withReplayedSearches(response, completed)
         : response
       shown.push(...records(visible.output))
       return mergedResponse(visible, shown, reported)

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, test } from "bun:test"
 
 import type { WebEvent, WebResponse } from "~/services/web/tool-loop"
 
+import { adaptResponsesToMessagesCandidate } from "~/routes/responses/messages-bridge"
 import {
   finalizeNativeResponsesRequest,
   prepareResponsesRequest,
@@ -14,6 +15,7 @@ import {
   readManagedWebSearchReplay,
 } from "~/services/web/web-search-replay"
 
+import { mergeTurns } from "./helpers/messages-turns"
 import {
   seedProtocolDatabase,
   useProtocolDatabase,
@@ -164,6 +166,11 @@ function replayed({ id: _id, status: _status, ...call }: JsonRecord) {
   return call
 }
 
+/** The `key` of each block, sorted. */
+function blockIds(blocks: Array<unknown>, key: string): Array<unknown> {
+  return (blocks as Array<JsonRecord>).map((block) => block[key]).toSorted()
+}
+
 describe("hosted search answered by the gateway while Intercept is on", () => {
   test("runs as its own upstream round and streams a replayable web_search_call", async () => {
     const source = payload({ stream: true })
@@ -302,6 +309,29 @@ describe("hosted search answered by the gateway while Intercept is on", () => {
     ])
   })
 
+  test("text after a round's last search stays before its result on replay", async () => {
+    const narration = {
+      type: "message",
+      id: "msg_n",
+      status: "completed",
+      role: "assistant",
+      content: [{ type: "output_text", text: "Reading it.", annotations: [] }],
+    }
+    const { sent, result } = run(payload(), [[search, narration], [answer]], {
+      stream: false,
+    })
+    const output = ((await result) as JsonRecord).output
+
+    // The order the continuation sent the model.
+    expect(sent[1].input).toEqual([user, search, narration, searchOutput])
+    expect(expandReplayedSearches(output)).toEqual([
+      replayed(search),
+      narration,
+      searchOutput,
+      answer,
+    ])
+  })
+
   test("a round with a client call returns it beside the answered search", async () => {
     const { sent, result } = run(payload(), [[reasoning, search, shellCall]], {
       stream: true,
@@ -331,6 +361,47 @@ describe("hosted search answered by the gateway while Intercept is on", () => {
   })
 })
 
+describe("a replayed round stays whole", () => {
+  test("a handed-back round keeps every client call before its results", async () => {
+    const first = { ...shellCall, id: "fc_0", call_id: "call_shell_a" }
+    const { result } = run(payload(), [[first, search, shellCall]], {
+      stream: true,
+    })
+    const items = completedOutput(await collect(await result))
+    const outputs = [first, shellCall].map((call) => ({
+      type: "function_call_output",
+      call_id: call.call_id,
+      output: "ok",
+    }))
+
+    expect(expandReplayedSearches([...items, ...outputs])).toEqual([
+      first,
+      replayed(search),
+      shellCall,
+      searchOutput,
+      ...outputs,
+    ])
+
+    // A later turn bridged to Messages answers all three calls in one turn.
+    const candidate = await adaptResponsesToMessagesCandidate({
+      source: {
+        model: "claude-opus-4.7",
+        input: [user, ...items, ...outputs],
+      },
+    })
+    const turns = mergeTurns(candidate.payload.messages)
+    expect(turns.map((turn) => turn.role)).toEqual([
+      "user",
+      "assistant",
+      "user",
+    ])
+    expect(blockIds(turns[1].content, "id")).toHaveLength(3)
+    expect(blockIds(turns[2].content, "tool_use_id")).toEqual(
+      blockIds(turns[1].content, "id"),
+    )
+  })
+})
+
 describe("gateway-run search: choices, cancellation, and limits", () => {
   test("an allowed_tools choice names the function that replaced hosted search", async () => {
     const source = payload({
@@ -350,6 +421,26 @@ describe("gateway-run search: choices, cancellation, and limits", () => {
         { type: "function", name: "web_search" },
         { type: "function", name: "shell" },
       ],
+    })
+  })
+
+  test("a search continuation keeps an allowed_tools choice's tool list", async () => {
+    const source = payload({
+      tool_choice: {
+        type: "allowed_tools",
+        mode: "required",
+        tools: [{ type: "web_search" }],
+      },
+    })
+    const { sent, result } = run(source, [[search], [answer]], {
+      stream: false,
+    })
+    await result
+
+    expect(sent[1].tool_choice).toEqual({
+      type: "allowed_tools",
+      mode: "auto",
+      tools: [{ type: "function", name: "web_search" }],
     })
   })
 

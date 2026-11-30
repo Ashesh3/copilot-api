@@ -60,15 +60,27 @@ export function requestedWebPages(query: string): Array<string> {
   return [...urls]
 }
 
-/** A domain restriction entry as a bare lowercase host suffix. */
+/**
+ * A host as the URL parser writes it (lowercase ASCII, Unicode names in
+ * punycode) without the optional DNS root dot, or "" when it is not a host.
+ */
+function canonicalHost(host: string): string {
+  try {
+    return new URL(`http://${host}`).hostname.replace(/\.$/u, "")
+  } catch {
+    return ""
+  }
+}
+
+/** A domain restriction entry as a canonical host suffix. */
 function domainOf(entry: string): string {
   const host = entry
     .trim()
-    .toLowerCase()
-    .replace(/^[a-z][\d+.a-z-]*:\/\//u, "")
+    .replace(/^[a-z][\d+.a-z-]*:\/\//iu, "")
     .replace(/[/?#].*$/u, "")
     .replace(/:\d+$/u, "")
-  return host.replace(/^\*?\./u, "")
+    .replace(/^\*?\./u, "")
+  return host ? canonicalHost(host) : ""
 }
 
 function inDomain(host: string, entry: string): boolean {
@@ -88,7 +100,7 @@ export function forbiddenPage(
   domains: PageDomains,
 ): string | undefined {
   return urls.find((url) => {
-    const host = new URL(url).hostname.toLowerCase()
+    const host = canonicalHost(new URL(url).hostname)
     if (
       domains.allowed?.length
       && !domains.allowed.some((entry) => inDomain(host, entry))
