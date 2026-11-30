@@ -8,6 +8,7 @@ import type { ManagedToolResult } from "./tool-executor"
 import type { CompletedWebCall } from "./tool-output"
 
 import { RESPONSES_CALL_TYPES } from "./droid-web-protocol"
+import { requestedWebPages } from "./page-urls"
 import { isRecord } from "./tool-context"
 import { records, responseOutputText } from "./tool-output"
 
@@ -38,6 +39,11 @@ export interface ManagedWebSearchReplay {
   readonly count: number
   /** A root signature covers the complete decoded envelope, not one child. */
   readonly signed?: true
+  /**
+   * The round ended by handing client calls back to the client, so the
+   * round's results follow those calls in a replay.
+   */
+  readonly handoff?: true
 }
 
 export function isReplayToolUse(
@@ -84,6 +90,7 @@ function envelopeJson(replay: ManagedWebSearchReplay): string {
     tool_result: replay.toolResult,
     index: replay.index,
     count: replay.count,
+    ...(replay.handoff ? { handoff: true } : {}),
   })
 }
 
@@ -174,6 +181,7 @@ export function readManagedWebSearchReplay(
     ) ?
       { signed: true as const }
     : {}),
+    ...(parsed.handoff === true ? { handoff: true as const } : {}),
   }
 }
 
@@ -217,11 +225,13 @@ export function managedWebSearchAction(input: JsonRecord) {
   if (typeof input.url === "string" && input.url) {
     return { type: "open_page", url: input.url }
   }
-  return {
-    type: "search",
-    query:
-      typeof input.query === "string" ? input.query : JSON.stringify(input),
-  }
+  if (typeof input.query !== "string")
+    return { type: "search", query: JSON.stringify(input) }
+  // A URL in the query is read as a page, as the gateway runs it.
+  const [page] = requestedWebPages(input.query)
+  return page ?
+      { type: "open_page", url: page }
+    : { type: "search", query: input.query }
 }
 
 /**
@@ -232,7 +242,7 @@ export function managedWebSearchAction(input: JsonRecord) {
 export function managedWebSearchCall(
   toolUse: AnthropicToolUseBlock,
   result: ManagedToolResult,
-  position: { index: number; count: number },
+  position: { index: number; count: number; handoff?: true },
 ): ResponseOutputWebSearchCall {
   const state = encodeReplay({
     toolUse: structuredClone(toolUse),
@@ -267,10 +277,12 @@ function callInput(input: unknown): JsonRecord {
 /**
  * A finished native Responses round with each answered function call
  * replaced, in place, by the replayable `web_search_call` the client keeps.
+ * `handoff` marks a round that returns client calls to the client.
  */
 export function withReplayedSearches(
   response: JsonRecord,
   completed: ReadonlyArray<CompletedWebCall>,
+  options: { handoff?: boolean } = {},
 ): JsonRecord {
   const output = records(response.output).map((item): JsonRecord => {
     if (item.type !== "function_call" || item.namespace) return item
@@ -286,11 +298,52 @@ export function withReplayedSearches(
           input: callInput(call.input),
         },
         result,
-        { index, count: completed.length },
+        {
+          index,
+          count: completed.length,
+          ...(options.handoff ? { handoff: true as const } : {}),
+        },
       ),
     }
   })
   return { ...response, output, output_text: responseOutputText(output) }
+}
+
+/**
+ * The calls and results as the continuation the model read carries them:
+ * an operator may have edited either while Intercept held that request.
+ * `sentBody` is the continuation body actually sent upstream.
+ */
+export function approvedCompletions(
+  completed: ReadonlyArray<CompletedWebCall>,
+  sentBody: string | undefined,
+): Array<CompletedWebCall> {
+  let input: Array<JsonRecord> = []
+  try {
+    const sent: unknown = sentBody ? JSON.parse(sentBody) : undefined
+    if (isRecord(sent)) input = records(sent.input)
+  } catch {
+    return [...completed]
+  }
+  return completed.map(({ call, result }) => {
+    const sentCall = input.find(
+      (item) => item.type === "function_call" && item.call_id === call.id,
+    )
+    const sentOutput = input.find(
+      (item) =>
+        item.type === "function_call_output" && item.call_id === call.id,
+    )
+    return {
+      call:
+        typeof sentCall?.arguments === "string" ?
+          { ...call, input: sentCall.arguments }
+        : call,
+      result:
+        typeof sentOutput?.output === "string" ?
+          { ...result, text: sentOutput.output }
+        : result,
+    }
+  })
 }
 
 function replayOf(item: unknown): ManagedWebSearchReplay | undefined {
@@ -301,28 +354,33 @@ function replayOf(item: unknown): ManagedWebSearchReplay | undefined {
 
 /**
  * Restore the function call and output each replayed search holds, for a
- * native Responses upstream. Outputs follow every call of their round, as
- * they did in the continuation the model answered.
+ * native Responses upstream, in the order the model saw them: a round's
+ * results follow all of its calls (and any text between them), and a round
+ * that handed client calls back has its results after those calls.
  */
 export function expandReplayedSearches<T>(input: T): T {
   if (!Array.isArray(input) || !input.some((item) => replayOf(item)))
     return input
   const expanded: Array<unknown> = []
   let outputs: Array<JsonRecord> = []
+  /** The current round still has managed calls to come. */
+  let roundOpen = false
+  let handoff = false
+  const flush = () => {
+    expanded.push(...outputs)
+    outputs = []
+  }
   for (const item of input as Array<unknown>) {
     const replay = replayOf(item)
-    if (
-      outputs.length > 0
-      && !replay
-      && (!isRecord(item) || !RESPONSES_CALL_TYPES.has(String(item.type)))
-    ) {
-      expanded.push(...outputs)
-      outputs = []
-    }
     if (!replay) {
+      const clientCall =
+        isRecord(item) && RESPONSES_CALL_TYPES.has(String(item.type))
+      if (outputs.length > 0 && !roundOpen && (!handoff || !clientCall)) flush()
       expanded.push(item)
       continue
     }
+    // A later round's first call closes the round before it.
+    if (replay.index === 0 && !roundOpen) flush()
     const { toolUse, toolResult } = replay
     expanded.push({
       type: "function_call",
@@ -338,7 +396,9 @@ export function expandReplayedSearches<T>(input: T): T {
           toolResult.content
         : JSON.stringify(toolResult.content),
     })
+    roundOpen = replay.index < replay.count - 1
+    handoff = replay.handoff === true
   }
-  expanded.push(...outputs)
+  flush()
   return expanded as T
 }

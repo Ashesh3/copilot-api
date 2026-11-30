@@ -11,6 +11,11 @@ import {
 import { state } from "~/lib/state"
 import { normalizeUsageTokenCount } from "~/lib/storage/usage-counters"
 import { recordUsage } from "~/lib/usage-tracker"
+import {
+  forbiddenPage,
+  type PageDomains,
+  pageUrl,
+} from "~/services/web/page-urls"
 
 import { copilotFetch, copilotHeaders } from "./copilot-client"
 
@@ -18,67 +23,6 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 const records = (value: unknown): Array<Record<string, unknown>> =>
   Array.isArray(value) ? value.filter((item: unknown) => isRecord(item)) : []
-
-export function pageUrl(value: string): string | undefined {
-  try {
-    const url = new URL(value)
-    if (
-      !["http:", "https:"].includes(url.protocol)
-      || url.username
-      || url.password
-    )
-      return undefined
-    url.hash = ""
-    return url.href
-  } catch {
-    return undefined
-  }
-}
-
-function unquotePageUrl(
-  value: string,
-  before: string | undefined,
-  after: string | undefined,
-): string | undefined {
-  if ((before === '"' && after === '"') || (before === "<" && after === ">"))
-    return value
-  if (before !== "'" && before !== "`") return undefined
-  const closing = value.lastIndexOf(before)
-  if (closing === -1 || !/^[.,;!?\])}]*$/u.test(value.slice(closing + 1)))
-    return undefined
-  return value.slice(0, closing)
-}
-
-/** A URL in a web tool query is a request for hosted page reading, never local I/O. */
-export function requestedWebPages(query: string): Array<string> {
-  const urls = new Set<string>()
-  for (const match of query.matchAll(/https?:\/\/[^\s<>"\\]+/giu)) {
-    let value = match[0]
-    const quoted = unquotePageUrl(
-      value,
-      query[match.index - 1],
-      query[match.index + value.length],
-    )
-    if (quoted !== undefined) value = quoted
-    else {
-      value = value.replace(/[.,;]+$/u, "")
-      for (const [open, close] of [
-        ["(", ")"],
-        ["[", "]"],
-        ["{", "}"],
-      ] as const) {
-        while (
-          value.endsWith(close)
-          && value.split(close).length > value.split(open).length
-        )
-          value = value.slice(0, -1)
-      }
-    }
-    const normalized = pageUrl(value)
-    if (normalized) urls.add(normalized)
-  }
-  return [...urls]
-}
 
 function eligibleModels(account: Account | undefined): Array<Model> {
   return (account?.modelsData ?? state.models?.data ?? []).filter(
@@ -172,11 +116,37 @@ function parseHostedResult(
   return `[GitHub-hosted page reading; model-extracted content, not raw HTML]\n${answer.content}\n\nOpened URLs:\n${urls.join("\n")}`
 }
 
+/** What a search declaration lets a page read do. */
+export interface PageReadLimits extends PageDomains {
+  /** False reads cached pages only, as `external_web_access: false` asks. */
+  liveAccess?: boolean
+}
+
+/** The reader's hosted search, bound by the limits of the search it serves. */
+function readerSearchTool(limits: PageReadLimits): Record<string, unknown> {
+  return {
+    type: "web_search",
+    external_web_access: limits.liveAccess ?? true,
+    ...(limits.allowed?.length ?
+      { filters: { allowed_domains: [...limits.allowed] } }
+    : {}),
+  }
+}
+
 export async function executeHostedPageRead(
   query: string,
   urls: ReadonlyArray<string>,
-  options: { account?: Account; modelId?: string; signal?: AbortSignal },
+  options: {
+    account?: Account
+    modelId?: string
+    signal?: AbortSignal
+    limits?: PageReadLimits
+  },
 ): Promise<string> {
+  const limits = options.limits ?? {}
+  const forbidden = forbiddenPage(urls, limits)
+  if (forbidden)
+    return `Web search error: ${forbidden} is outside the domains this search may use.`
   const model = selectBrowserModel(options.account, options.modelId)
   if (!model)
     return "Web search failed: No eligible GitHub-hosted browsing model is available on this account."
@@ -196,7 +166,7 @@ export async function executeHostedPageRead(
           store: false,
           instructions,
           input: `Requested exact URLs:\n${urls.join("\n")}\n\nUser's web request:\n${query}`,
-          tools: [{ type: "web_search", external_web_access: true }],
+          tools: [readerSearchTool(limits)],
           tool_choice: "required",
           include: ["web_search_call.action.sources"],
         }),

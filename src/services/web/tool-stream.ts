@@ -794,7 +794,10 @@ class RoundState {
   }
 }
 
-/** A replaced item streams as its own completed item at the same index. */
+/**
+ * A replaced item streams as its own completed item at the same index; a
+ * search also streams its lifecycle events, as a native search does.
+ */
 function* replacedItemEvents(
   index: number,
   item: Record<string, unknown>,
@@ -803,6 +806,12 @@ function* replacedItemEvents(
     output_index: index,
     item: { id: item.id, type: item.type, status: "in_progress" },
   })
+  if (item.type === "web_search_call") {
+    const at = { item_id: item.id, output_index: index }
+    yield eventFor("response.web_search_call.in_progress", at)
+    yield eventFor("response.web_search_call.searching", at)
+    yield eventFor("response.web_search_call.completed", at)
+  }
   yield eventFor("response.output_item.done", { output_index: index, item })
 }
 

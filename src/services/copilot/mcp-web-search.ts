@@ -33,16 +33,13 @@ import { peekStorageRuntime } from "~/lib/storage/runtime"
 import { tokenPool } from "~/lib/token-pool"
 import { copilotBaseUrl } from "~/services/copilot/copilot-client"
 import { createCopilotTransportInit } from "~/services/copilot/transport-options"
+import { pageUrl, requestedWebPages } from "~/services/web/page-urls"
 import {
   isCallerOwnedWebSearch,
   webToolError,
 } from "~/services/web/tool-context"
 
-import {
-  executeHostedPageRead,
-  pageUrl,
-  requestedWebPages,
-} from "./hosted-web-search"
+import { executeHostedPageRead, type PageReadLimits } from "./hosted-web-search"
 
 // --- MCP Session State ---
 
@@ -104,6 +101,8 @@ export interface WebSearchExecutionOptions {
   sessionId?: string
   /** Explicit command targets; [] keeps prior-context URLs from changing search routing. */
   pageUrls?: ReadonlyArray<string>
+  /** What the search declaration lets page reads do. */
+  limits?: PageReadLimits
 }
 
 export interface WebSearchToolOptions {
@@ -410,6 +409,7 @@ const executeWebSearchTurn = async (
         account: credentials.account,
         modelId: options.modelId,
         signal,
+        limits: options.limits,
       })
     // Capture session ID locally so concurrent calls don't interfere
     const sessionId = await ensureSession(credentials)

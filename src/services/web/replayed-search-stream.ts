@@ -1,3 +1,5 @@
+import { withSentBodies } from "~/lib/intercept/upstream"
+
 import type { PreparedManagedWebTools } from "./tool-context"
 import type {
   ManagedWebDispatch,
@@ -25,8 +27,8 @@ import {
   sumUsage,
   withoutUnexecutedManagedCalls,
 } from "./tool-output"
-import { placeEvents } from "./tool-stream-events"
-import { withReplayedSearches } from "./web-search-replay"
+import { placeEvents, type StreamPosition } from "./tool-stream-events"
+import { approvedCompletions, withReplayedSearches } from "./web-search-replay"
 
 // A native Responses client keeps each search the gateway answers as a
 // `web_search_call` whose state replays the call and its result (see
@@ -75,6 +77,60 @@ function reportedUsage(
     : round.total
 }
 
+/** Whether the round returns client calls besides the answered searches. */
+function handsOff(
+  response: JsonRecord,
+  completed: ReadonlyArray<CompletedWebCall>,
+): boolean {
+  const answered = new Set(completed.map(({ call }) => call.id))
+  return responseCalls(response, "responses").some(
+    (call) => !answered.has(call.id),
+  )
+}
+
+/**
+ * Send the round's continuation. Returns what came back and the searches as
+ * the continuation carried them to the model, with any edit the operator
+ * approved while Intercept held it, so the client replays what the model read.
+ */
+async function continueRound(
+  dispatch: ManagedWebDispatch,
+  response: JsonRecord,
+  completed: ReadonlyArray<CompletedWebCall>,
+): Promise<{ next: WebResponse; approved: Array<CompletedWebCall> }> {
+  const payload = continuationPayload(dispatch.processedPayload(), response, {
+    completed,
+    protocol: "responses",
+  })
+  let sent: string | undefined
+  const next = await withSentBodies(
+    (body) => {
+      sent = body
+    },
+    async () => await dispatch.send(payload),
+  )
+  return { next, approved: approvedCompletions(completed, sent) }
+}
+
+/** Stream a round's held items, the answered calls replaced in place. */
+function* showRound(
+  state: ReplayedStreamRoundState,
+  round: {
+    response: JsonRecord
+    visible: JsonRecord
+    position: StreamPosition
+    output: Array<JsonRecord>
+  },
+): Generator<WebEvent> {
+  const { response, visible, position, output } = round
+  output.push(...records(visible.output))
+  yield* placeEvents(
+    state.pendingEvents(replacedItems(response, visible)),
+    position,
+  )
+  position.offset += state.visibleSize(visible)
+}
+
 /**
  * Finish one streamed round. Answered calls reach the client in place as
  * replayable searches; client calls of the round end the response, since
@@ -89,43 +145,41 @@ export async function* finishReplayedStreamRound(
   const { state, response, position, output } = round
   const completed =
     state.truncated ? [] : await completeWebCalls(options, prepared, response)
+  if (completed.length > 0 && !handsOff(response, completed)) {
+    checkWebContinuationLimit(round.index)
+    round.observedUsage.nextRound()
+    // The searches stream once the continuation is approved and sent.
+    const { next, approved } = await continueRound(
+      round.dispatch,
+      response,
+      completed,
+    )
+    yield* showRound(state, {
+      response,
+      visible: withReplayedSearches(response, approved),
+      position,
+      output,
+    })
+    if (!isWebStream(next))
+      throw webToolError(
+        "web_tool_protocol_error",
+        "Expected streaming tool continuation.",
+      )
+    return next
+  }
   const visible =
     completed.length > 0 ?
-      withReplayedSearches(response, completed)
+      withReplayedSearches(response, completed, { handoff: true })
     : state.visibleResponse(response, [])
-  output.push(...records(visible.output))
-  yield* placeEvents(
-    state.pendingEvents(replacedItems(response, visible)),
-    position,
-  )
-  position.offset += state.visibleSize(visible)
-  if (
-    completed.length === 0
-    || responseCalls(visible, "responses").length > 0
-  ) {
-    position.offset = 0
-    const usage = reportedUsage(prepared, {
-      index: round.index,
-      last: response.usage,
-      total: round.usage,
-    })
-    yield* placeEvents(state.terminalEvents(visible, usage, output), position)
-    return undefined
-  }
-  checkWebContinuationLimit(round.index)
-  const payload = continuationPayload(
-    round.dispatch.processedPayload(),
-    response,
-    { completed, protocol: "responses" },
-  )
-  round.observedUsage.nextRound()
-  const next = await round.dispatch.send(payload)
-  if (!isWebStream(next))
-    throw webToolError(
-      "web_tool_protocol_error",
-      "Expected streaming tool continuation.",
-    )
-  return next
+  yield* showRound(state, { response, visible, position, output })
+  position.offset = 0
+  const usage = reportedUsage(prepared, {
+    index: round.index,
+    last: response.usage,
+    total: round.usage,
+  })
+  yield* placeEvents(state.terminalEvents(visible, usage, output), position)
+  return undefined
 }
 
 function mergedResponse(
@@ -160,7 +214,10 @@ export async function completeReplayedBufferedRequest(
       (call) => !call.clientOwned && prepared.managed.has(call.name),
     )
     // Like streaming, a round the gateway did not touch passes unchanged.
-    if (round === 0 && !owned && !unsuccessful) return response
+    if (round === 0 && !owned && !unsuccessful) {
+      options.signal?.throwIfAborted()
+      return response
+    }
     input.observedUsage.observe(
       response.status === "failed" ? undefined : response.usage,
       owned,
@@ -185,25 +242,23 @@ export async function completeReplayedBufferedRequest(
       return mergedResponse(visible, shown, reported)
     }
     const completed = await completeWebCalls(options, prepared, response)
-    const visible =
-      completed.length > 0 ?
-        withReplayedSearches(response, completed)
-      : response
-    shown.push(...records(visible.output))
-    if (
-      completed.length === 0
-      || responseCalls(visible, "responses").length > 0
-    )
+    if (completed.length === 0 || handsOff(response, completed)) {
+      const visible =
+        completed.length > 0 ?
+          withReplayedSearches(response, completed, { handoff: true })
+        : response
+      shown.push(...records(visible.output))
       return mergedResponse(visible, shown, reported)
+    }
     checkWebContinuationLimit(round)
     options.onRound?.({ response, completed })
-    const payload = continuationPayload(
-      input.dispatch.processedPayload(),
-      response,
-      { completed, protocol: "responses" },
-    )
     input.observedUsage.nextRound()
-    const next = await input.dispatch.send(payload)
+    const { next, approved } = await continueRound(
+      input.dispatch,
+      response,
+      completed,
+    )
+    shown.push(...records(withReplayedSearches(response, approved).output))
     if (isWebStream(next))
       throw webToolError(
         "web_tool_protocol_error",

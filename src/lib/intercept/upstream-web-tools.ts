@@ -17,12 +17,33 @@ function isUpstreamWebTool(value: unknown): boolean {
   )
 }
 
-/** Drop the choice that forced a removed tool; the default lets the model choose. */
-function choiceForced(choice: unknown, removed: ReadonlySet<string>): boolean {
-  if (!isRecord(choice)) return false
-  if (isUpstreamWebTool(choice)) return true
-  const name = isRecord(choice.function) ? choice.function.name : choice.name
+function isRemoved(value: unknown, removed: ReadonlySet<string>): boolean {
+  if (!isRecord(value)) return false
+  if (isUpstreamWebTool(value)) return true
+  const name = isRecord(value.function) ? value.function.name : value.name
   return typeof name === "string" && removed.has(name)
+}
+
+/**
+ * The tool choice left once removed tools are gone: a choice that forced one
+ * is dropped (the default lets the model choose), and an `allowed_tools`
+ * list loses them, or is dropped when nothing it allowed remains.
+ */
+function remainingChoice(
+  choice: unknown,
+  removed: ReadonlySet<string>,
+): unknown {
+  if (isRemoved(choice, removed)) return undefined
+  if (
+    !isRecord(choice)
+    || choice.type !== "allowed_tools"
+    || !Array.isArray(choice.tools)
+  )
+    return choice
+  const tools = choice.tools.filter(
+    (tool: unknown) => !isRemoved(tool, removed),
+  )
+  return tools.length > 0 ? { ...choice, tools } : undefined
 }
 
 /**
@@ -52,8 +73,12 @@ export function withoutUpstreamWebTools(body: string): string {
       changed = true
       if (tools.length > 0) payload.tools = tools
       else delete payload.tools
-      if (tools.length === 0 || choiceForced(payload.tool_choice, removed))
-        delete payload.tool_choice
+      const choice =
+        tools.length > 0 ?
+          remainingChoice(payload.tool_choice, removed)
+        : undefined
+      if (choice === undefined) delete payload.tool_choice
+      else payload.tool_choice = choice
       if (Array.isArray(payload.include)) {
         payload.include = payload.include.filter(
           (entry: unknown) =>

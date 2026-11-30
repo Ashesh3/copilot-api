@@ -4,8 +4,8 @@ import { Hono } from "hono"
 
 import { getLastUsedAccountId } from "~/lib/account-router"
 import { setRequestContext } from "~/lib/request-logger"
-import { pageUrl } from "~/services/copilot/hosted-web-search"
 import { executeWebSearch } from "~/services/copilot/mcp-web-search"
+import { pageUrl } from "~/services/web/page-urls"
 
 export const codexSearchRoutes = new Hono()
 

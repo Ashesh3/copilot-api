@@ -530,14 +530,27 @@ class ManagedDeclarations {
     const name = availableName(preferred, this.names)
     this.managed.set(name, tool)
     this.active.injected.set(name, tool)
+    // The function stands in for the hosted default a choice may force.
+    if (hostedDefault) this.hostedName ??= name
     return [customTool(name, this.protocol)]
   }
 
-  /** A choice forcing hosted search forces the function that replaced it. */
+  /**
+   * A choice forcing hosted search, directly or in an `allowed_tools` list,
+   * names the function that replaced it instead.
+   */
   toolChoice(choice: unknown): unknown {
-    return this.hostedName && isRecord(choice) && isHostedSearch(choice) ?
-        { type: "function", name: this.hostedName }
-      : choice
+    const name = this.hostedName
+    if (!name || !isRecord(choice)) return choice
+    if (isHostedSearch(choice)) return { type: "function", name }
+    if (choice.type !== "allowed_tools" || !Array.isArray(choice.tools))
+      return choice
+    const tools = choice.tools.map((tool: unknown) =>
+      isRecord(tool) && isHostedSearch(tool) ?
+        { type: "function", name }
+      : tool,
+    )
+    return { ...choice, tools }
   }
 
   private manage(
@@ -620,10 +633,10 @@ export function prepareManagedWebTools(
     tools,
   })
   payload.tools = tools.map((tool) => declarations.declare(tool))
-  if (payload.tool_choice !== undefined)
-    payload.tool_choice = declarations.toolChoice(payload.tool_choice)
   if (defaultsAllowed)
     payload.tools.push(...declarations.defaults(hostedDefault))
+  if (payload.tool_choice !== undefined)
+    payload.tool_choice = declarations.toolChoice(payload.tool_choice)
   return {
     payload,
     managed: declarations.managed,

@@ -154,6 +154,16 @@ function completedOutput(output: Array<JsonRecord>): Array<JsonRecord> {
   return completed.response.output as Array<JsonRecord>
 }
 
+/** A search result as the continuation sends it. */
+function searchOutputFor(id: string) {
+  return { type: "function_call_output", call_id: id, output: RESULT }
+}
+
+/** A call as a replay restores it: without its upstream item ID and status. */
+function replayed({ id: _id, status: _status, ...call }: JsonRecord) {
+  return call
+}
+
 describe("hosted search answered by the gateway while Intercept is on", () => {
   test("runs as its own upstream round and streams a replayable web_search_call", async () => {
     const source = payload({ stream: true })
@@ -188,6 +198,16 @@ describe("hosted search answered by the gateway while Intercept is on", () => {
     ])
     const call = done[1].item as JsonRecord
     expect(call.action).toEqual({ type: "open_page", url: PAGE })
+    // A native search's lifecycle events come with the replaced item.
+    expect(
+      output.filter((e) => e.output_index === 1).map((e) => e.type),
+    ).toEqual([
+      "response.output_item.added",
+      "response.web_search_call.in_progress",
+      "response.web_search_call.searching",
+      "response.web_search_call.completed",
+      "response.output_item.done",
+    ])
     expect(readManagedWebSearchReplay(call.encrypted_content)).toMatchObject({
       toolUse: { id: "call_ws", name: "web_search", input: { url: PAGE } },
       toolResult: { content: RESULT },
@@ -226,7 +246,7 @@ describe("hosted search answered by the gateway while Intercept is on", () => {
       "web_search_call",
       "function_call",
     ])
-    // The search output follows every call of its round, as it did upstream.
+    // The search round's result came before the next round's client call.
     const shellOutput = {
       type: "function_call_output",
       call_id: "call_shell",
@@ -235,9 +255,50 @@ describe("hosted search answered by the gateway while Intercept is on", () => {
     const { id: _id, status: _status, ...replayedCall } = search
     expect(expandReplayedSearches([...items, shellOutput])).toEqual([
       replayedCall,
-      shellCall,
       searchOutput,
+      shellCall,
       shellOutput,
+    ])
+  })
+
+  test("consecutive search rounds and text between parallel searches replay in order", async () => {
+    const second = {
+      ...search,
+      id: "fc_3",
+      call_id: "call_ws2",
+      arguments: JSON.stringify({ query: "second" }),
+    }
+    const narration = {
+      type: "message",
+      id: "msg_n",
+      status: "completed",
+      role: "assistant",
+      content: [{ type: "output_text", text: "Two pages.", annotations: [] }],
+    }
+
+    const rounds = run(payload(), [[search], [second], [answer]], {
+      stream: false,
+    })
+    const sequential = ((await rounds.result) as JsonRecord).output
+    expect(expandReplayedSearches(sequential)).toEqual([
+      replayed(search),
+      searchOutputFor("call_ws"),
+      replayed(second),
+      searchOutputFor("call_ws2"),
+      answer,
+    ])
+
+    const parallel = run(payload(), [[search, narration, second], [answer]], {
+      stream: false,
+    })
+    const together = ((await parallel.result) as JsonRecord).output
+    expect(expandReplayedSearches(together)).toEqual([
+      replayed(search),
+      narration,
+      replayed(second),
+      searchOutputFor("call_ws"),
+      searchOutputFor("call_ws2"),
+      answer,
     ])
   })
 
@@ -253,6 +314,62 @@ describe("hosted search answered by the gateway while Intercept is on", () => {
       ["web_search_call", "ws_call_ws"],
       ["function_call", "fc_2"],
     ])
+    // The handed-off round's result follows the client's call on replay.
+    const shellOutput = {
+      type: "function_call_output",
+      call_id: "call_shell",
+      output: "ok",
+    }
+    const { id: _id, status: _status, ...replayedCall } = search
+    expect(expandReplayedSearches([...items, shellOutput])).toEqual([
+      reasoning,
+      replayedCall,
+      shellCall,
+      searchOutput,
+      shellOutput,
+    ])
+  })
+})
+
+describe("gateway-run search: choices, cancellation, and limits", () => {
+  test("an allowed_tools choice names the function that replaced hosted search", async () => {
+    const source = payload({
+      tool_choice: {
+        type: "allowed_tools",
+        mode: "auto",
+        tools: [{ type: "web_search" }, { type: "function", name: "shell" }],
+      },
+    })
+    const { sent, result } = run(source, [[answer]], { stream: false })
+    await result
+
+    expect(sent[0].tool_choice).toEqual({
+      type: "allowed_tools",
+      mode: "auto",
+      tools: [
+        { type: "function", name: "web_search" },
+        { type: "function", name: "shell" },
+      ],
+    })
+  })
+
+  test("a request aborted while its first round arrives is not answered", async () => {
+    const abort = new AbortController()
+    const result = runWithWebTools(payload(), () =>
+      runManagedWebRequest({
+        protocol: "responses",
+        nativeResponses: true,
+        gatewaySearch: true,
+        payload: payload(),
+        signal: abort.signal,
+        send: async () => {
+          abort.abort()
+          return { id: "resp_1", status: "completed", output: [answer] }
+        },
+      }),
+    )
+
+    expect(await result.catch((error: unknown) => error)).toBeInstanceOf(Error)
   })
 
   test("whole responses carry the same replayable searches", async () => {

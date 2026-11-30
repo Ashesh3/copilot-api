@@ -916,7 +916,10 @@ can match), no web search or page read happens out of its sight:
   GitHub-hosted page read for a URL, the Copilot MCP search call for a query,
   and the next request carrying the result are each held separately. The
   search, its results, and the text the model reads can all be edited before
-  the model answers. Each search adds an upstream round trip.
+  the model answers; the search the client keeps replays the approved text.
+  The declaration's limits still bind it: `external_web_access: false` reads
+  cached pages only, and a page outside its allowed (or inside its blocked)
+  domains is not opened. Each search adds an upstream round trip.
 - A web tool an upstream would still run inside its own call (Responses
   `web_search`, Anthropic `web_search_*` and `web_fetch_*` server tools,
   Chat `web_search_options`) is removed from the request, with any tool choice

@@ -1,6 +1,9 @@
+import type { PageReadLimits } from "~/services/copilot/hosted-web-search"
+
 import {
   buildWebSearchQuery,
   executeWebSearch,
+  getWebSearchToolOptions,
 } from "~/services/copilot/mcp-web-search"
 
 import type { ManagedWebTool, WebToolsContext } from "./tool-context"
@@ -65,6 +68,21 @@ export async function executeManagedWebCall(
       query: input.query,
     }),
   )
-  const text = await executeWebSearch(query, signal)
+  const text = await executeWebSearch(query, signal, {
+    limits: pageReadLimits(tool.source),
+  })
   return { text, isError: /^Web search (?:failed|error):/.test(text) }
+}
+
+/**
+ * The declaration's own limits bind the pages a search may open: cached-only
+ * access and allowed or blocked domains, as hosted search would apply them.
+ */
+function pageReadLimits(source: Record<string, unknown>): PageReadLimits {
+  const domains = getWebSearchToolOptions(source)
+  return {
+    ...(source.external_web_access === false ? { liveAccess: false } : {}),
+    ...(domains.allowedDomains ? { allowed: domains.allowedDomains } : {}),
+    ...(domains.blockedDomains ? { blocked: domains.blockedDomains } : {}),
+  }
 }

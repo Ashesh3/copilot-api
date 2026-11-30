@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks"
+
 import type { UpstreamSendReason } from "~/lib/routing-telemetry"
 
 import { replaceModelFallbackResponse } from "~/lib/model-fallback"
@@ -201,6 +203,19 @@ function withoutUnseenWebTools(request: UpstreamSend, body: string): string {
   return mayHold ? stripped : body
 }
 
+const sentBodyListener = new AsyncLocalStorage<(body: string) => void>()
+
+/**
+ * Run `work`, reporting the request body each upstream send inside it puts
+ * on the wire: the operator's approved edit when Intercept held it.
+ */
+export async function withSentBodies<T>(
+  onSent: (body: string) => void,
+  work: () => Promise<T>,
+): Promise<T> {
+  return await sentBodyListener.run(onSent, work)
+}
+
 /**
  * Hold, pass through, or replay one upstream request, send it, and hold its
  * response unless an enclosing `interceptLogicalSend` owns the response.
@@ -212,7 +227,11 @@ export async function interceptUpstreamSend(
   request: UpstreamSend,
   send: (body: string | undefined) => Promise<Response>,
 ): Promise<Response> {
-  if (isInterceptBypassed()) return await send(undefined)
+  if (isInterceptBypassed()) {
+    if (typeof request.body === "string")
+      sentBodyListener.getStore()?.(request.body)
+    return await send(undefined)
+  }
   const owner = ownerStorage.getStore()
   const sent: SentRequest = { ...request }
   const { body: requestBody } = request
@@ -230,6 +249,7 @@ export async function interceptUpstreamSend(
     sent.snapshot = decided.snapshot
   }
   const body = sent.body === requestBody ? undefined : (sent.body as string)
+  if (typeof sent.body === "string") sentBodyListener.getStore()?.(sent.body)
   if (owner) {
     // Recorded even while Intercept is off, so turning it on mid-send still
     // attributes the settled response to the attempt that produced it.

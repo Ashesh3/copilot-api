@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 
-import { pageUrl } from "~/services/copilot/hosted-web-search"
+import { pageUrl } from "~/services/web/page-urls"
 
 /**
  * GitHub's hosted reader is sometimes unable to open any page and answers

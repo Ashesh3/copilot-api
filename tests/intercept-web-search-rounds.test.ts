@@ -229,9 +229,10 @@ test("Intercept holds each step of a hosted web search, including the page text 
     ])
     expect(JSON.stringify(items[1])).toContain("lists the Overwatch scanner")
     expect(items[0].action).toEqual({ type: "open_page", url: PAGE })
-    expect(
-      readManagedWebSearchReplay(items[0].encrypted_content)?.toolUse.input,
-    ).toEqual({ query: "scanner rules", url: PAGE })
+    // The client's history replays the page text the model actually read.
+    const replay = readManagedWebSearchReplay(items[0].encrypted_content)
+    expect(replay?.toolUse.input).toEqual({ query: "scanner rules", url: PAGE })
+    expect(replay?.toolResult.content).toContain("lists the Overwatch scanner")
   } finally {
     unsubscribe()
   }
