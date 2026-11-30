@@ -1,13 +1,17 @@
 import { RE2JS } from "re2js"
 
 import type {
+  InterceptAssistantConfig,
+  InterceptAssistantPreset,
   InterceptConfig,
   InterceptDirection,
   InterceptFilterCondition,
   InterceptFilterConfig,
   InterceptPhase,
+  InterceptPresetRule,
 } from "./types"
 
+import { applyPresetToAssistant } from "./items"
 export interface InterceptMatchContext {
   phase: InterceptPhase
   path: string
@@ -146,6 +150,62 @@ export function matchesInterceptFilters(
     return active.some((cond) => evaluateFilterCondition(cond, ctx))
   }
   return active.every((cond) => evaluateFilterCondition(cond, ctx))
+}
+
+/**
+ * Evaluates a preset matching rule against `ctx`. A rule with no enabled
+ * conditions matches everything (like filters with no active conditions).
+ */
+export function matchesPresetRule(
+  rule: InterceptPresetRule,
+  ctx: InterceptMatchContext,
+): boolean {
+  if (!rule.enabled) return false
+  const active = rule.conditions.filter((c) => c.enabled)
+  if (active.length === 0) return true
+  if (rule.matchMode === "any") {
+    return active.some((cond) => evaluateFilterCondition(cond, ctx))
+  }
+  return active.every((cond) => evaluateFilterCondition(cond, ctx))
+}
+
+/**
+ * Resolves the effective AI Assist config for a held item:
+ * 1. First enabled preset rule matching `ctx` whose presetId exists.
+ * 2. Otherwise the currently active preset (if any).
+ * 3. Otherwise `config.assistant` as-is.
+ * Autopilot, enabled, autoRun, and message types always come from `config.assistant`.
+ */
+export function resolveAssistantForItem(
+  config: InterceptConfig,
+  ctx: InterceptMatchContext,
+): {
+  assistant: InterceptAssistantConfig
+  preset?: InterceptAssistantPreset
+} {
+  const presets = config.assistantPresets ?? []
+  const byId = new Map(presets.map((preset) => [preset.id, preset]))
+  for (const rule of config.presetRules ?? []) {
+    const preset = byId.get(rule.presetId)
+    if (!preset) continue
+    if (matchesPresetRule(rule, ctx)) {
+      return {
+        assistant: applyPresetToAssistant(config.assistant, preset),
+        preset,
+      }
+    }
+  }
+  const active =
+    config.activeAssistantPresetId ?
+      byId.get(config.activeAssistantPresetId)
+    : undefined
+  if (active) {
+    return {
+      assistant: applyPresetToAssistant(config.assistant, active),
+      preset: active,
+    }
+  }
+  return { assistant: config.assistant }
 }
 
 export function shouldIntercept(

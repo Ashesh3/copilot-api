@@ -2,7 +2,6 @@ import { AlertDialog } from "@astryxdesign/core/AlertDialog"
 import { Badge } from "@astryxdesign/core/Badge"
 import { Banner } from "@astryxdesign/core/Banner"
 import { Button } from "@astryxdesign/core/Button"
-import { Card } from "@astryxdesign/core/Card"
 import {
   SegmentedControl,
   SegmentedControlItem,
@@ -12,19 +11,17 @@ import { HStack, VStack } from "@astryxdesign/core/Stack"
 import { StatusDot } from "@astryxdesign/core/StatusDot"
 import { Switch } from "@astryxdesign/core/Switch"
 import { Tab, TabList } from "@astryxdesign/core/TabList"
-import { Heading, Text } from "@astryxdesign/core/Text"
-import { TextInput } from "@astryxdesign/core/TextInput"
+import { Text } from "@astryxdesign/core/Text"
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react"
 
 import type {
   InterceptAssistantConfig,
+  InterceptAssistantPreset,
   InterceptConfig,
   InterceptDirection,
-  InterceptFilterConfig,
   InterceptItemSummary,
   InterceptPendingItem,
   InterceptSnapshot,
-  InterceptTimeoutAction,
 } from "../../../src/lib/intercept/types"
 
 import { EmptyState } from "../components/common"
@@ -34,11 +31,15 @@ import {
   type InterceptAssistantDefaults,
 } from "../components/InterceptAssistantPanel"
 import { InterceptDetail } from "../components/InterceptDetail"
-import { InterceptFiltersPanel } from "../components/InterceptFiltersPanel"
+import { InterceptPresetsBar } from "../components/InterceptPresetsBar"
 import {
   InterceptQueueRail,
   type QueueView,
 } from "../components/InterceptQueueRail"
+import {
+  InterceptRulesView,
+  type InterceptRulesDraft,
+} from "../components/InterceptRulesView"
 import { Page } from "../components/Page"
 import { RadioIcon } from "../icons"
 import { del, get, post, put } from "../lib/api"
@@ -56,6 +57,11 @@ import {
   withQueued,
   withUpdated,
 } from "../lib/intercept-live-state"
+import {
+  applyPresetFields,
+  buildNewPreset,
+  buildPresetDeletePatch,
+} from "../lib/intercept-presets"
 import { useToast } from "../lib/toast"
 
 const API = "/dashboard/api/intercept"
@@ -77,12 +83,6 @@ interface ConfigUpdateResponse {
 
 type ScreenView = "traffic" | "rules" | "assistant"
 
-interface RulesDraft {
-  timeoutSeconds: string
-  timeoutAction: InterceptTimeoutAction
-  filters: InterceptFilterConfig
-}
-
 const DIRECTION_TEXT: Record<InterceptDirection, string> = {
   both: "requests and responses",
   request: "requests",
@@ -100,11 +100,12 @@ function assistantFailureMessage(item: InterceptItemSummary): string {
     : `AI Assist failed for ${name}`
 }
 
-function rulesFromConfig(config: InterceptConfig): RulesDraft {
+function rulesFromConfig(config: InterceptConfig): InterceptRulesDraft {
   return {
     timeoutSeconds: String(config.timeoutSeconds),
     timeoutAction: config.timeoutAction,
     filters: config.filters,
+    presetRules: config.presetRules ?? [],
   }
 }
 
@@ -128,7 +129,7 @@ export default function InterceptScreen() {
   // Unsaved payload edits per held item. The store outlives this screen, so
   // switching items, lists, views, or dashboard sections never discards them.
   const drafts = useInterceptDrafts()
-  const [rulesDraft, setRulesDraft] = useState<RulesDraft | null>(null)
+  const [rulesDraft, setRulesDraft] = useState<InterceptRulesDraft | null>(null)
   const [assistantDraft, setAssistantDraft] =
     useState<InterceptAssistantConfig | null>(null)
   const [isSaving, setIsSaving] = useState(false)
@@ -407,9 +408,9 @@ export default function InterceptScreen() {
   const { config } = state
   const shownDetail = detail?.id === effectiveId ? detail : null
   const activeConditions =
-    config.filters.enabled ?
+    (config.filters.enabled ?
       config.filters.conditions.filter((condition) => condition.enabled).length
-    : 0
+    : 0) + (config.presetRules ?? []).filter((rule) => rule.enabled).length
 
   const rules = rulesDraft ?? rulesFromConfig(config)
   const rulesDirty =
@@ -421,7 +422,8 @@ export default function InterceptScreen() {
   const assistantDirty =
     assistantDraft !== null
     && JSON.stringify(assistantDraft) !== JSON.stringify(config.assistant)
-
+  const presets = config.assistantPresets ?? []
+  const activePresetId = config.activeAssistantPresetId ?? null
   const heldDraftCount = state.pending.filter((item) =>
     drafts.has(item.id),
   ).length
@@ -498,12 +500,75 @@ export default function InterceptScreen() {
       timeoutSeconds: Number(rules.timeoutSeconds),
       timeoutAction: rules.timeoutAction,
       filters: rules.filters,
+      presetRules: rules.presetRules,
     })
     setIsSaving(false)
     if (saved) {
       setRulesDraft(null)
       toast.success("Rules saved")
     }
+  }
+
+  const savePresetPatch = async (
+    patch: Partial<InterceptConfig>,
+    message: string,
+    clearRules = false,
+  ) => {
+    setIsSaving(true)
+    const saved = await patchConfig(patch)
+    setIsSaving(false)
+    if (!saved) return
+    setAssistantDraft(null)
+    if (clearRules) setRulesDraft(null)
+    toast.success(message)
+  }
+
+  const selectPreset = (presetId: string | null) => {
+    const preset =
+      presetId ? presets.find((entry) => entry.id === presetId) : undefined
+    void savePresetPatch(
+      {
+        activeAssistantPresetId: preset ? preset.id : null,
+        assistant: preset ? applyPresetFields(assistant, preset) : assistant,
+      },
+      preset ? `Switched to "${preset.name}"` : "Switched to custom settings",
+    )
+  }
+
+  const createPreset = (name: string) => {
+    const preset = buildNewPreset(name, assistant)
+    void savePresetPatch(
+      {
+        assistantPresets: [...presets, preset],
+        activeAssistantPresetId: preset.id,
+        assistant,
+      },
+      `Saved preset "${name}"`,
+    )
+  }
+
+  const updatePreset = (preset: InterceptAssistantPreset) => {
+    void savePresetPatch(
+      {
+        assistantPresets: presets.map((entry) =>
+          entry.id === preset.id ? preset : entry,
+        ),
+        assistant:
+          activePresetId === preset.id ?
+            applyPresetFields(assistant, preset)
+          : assistant,
+      },
+      `Updated preset "${preset.name}"`,
+    )
+  }
+
+  const deletePreset = (presetId: string) => {
+    const removed = presets.find((entry) => entry.id === presetId)
+    void savePresetPatch(
+      buildPresetDeletePatch(config, presetId),
+      removed ? `Deleted preset "${removed.name}"` : "Preset deleted",
+      true,
+    )
   }
 
   const saveAssistant = async () => {
@@ -616,82 +681,16 @@ export default function InterceptScreen() {
   }
 
   const renderRules = () => (
-    <div className="intercept-settings">
-      <div className="intercept-settings-inner">
-        <div className="intercept-settings-bar">
-          <Text type="supporting">
-            Choose what gets held, and what happens when a held item waits too
-            long.
-          </Text>
-          <HStack gap={2}>
-            {rulesDirty ?
-              <Button
-                label="Discard"
-                variant="ghost"
-                onClick={() => setRulesDraft(null)}
-              />
-            : null}
-            <Button
-              label="Save rules"
-              variant="primary"
-              isLoading={isSaving}
-              isDisabled={!rulesDirty || rulesTimeoutError !== undefined}
-              onClick={() => void saveRules()}
-            />
-          </HStack>
-        </div>
-
-        <Card>
-          <VStack gap={3}>
-            <VStack gap={0.5}>
-              <Heading level={3}>Hold timeout</Heading>
-              <Text type="supporting">
-                A held item resolves on its own after this long, so clients
-                never wait forever.
-              </Text>
-            </VStack>
-            <div className="intercept-hold-grid">
-              <TextInput
-                label="Timeout (seconds)"
-                description="15 to 3600"
-                width={200}
-                value={rules.timeoutSeconds}
-                status={
-                  rulesTimeoutError ?
-                    { type: "error", message: rulesTimeoutError }
-                  : undefined
-                }
-                onChange={(timeoutSeconds) =>
-                  setRulesDraft({ ...rules, timeoutSeconds })
-                }
-              />
-              <div className="intercept-field-group">
-                <Text type="label">When time runs out</Text>
-                <Text type="supporting">Applies to every held item</Text>
-                <SegmentedControl
-                  label="When time runs out"
-                  value={rules.timeoutAction}
-                  onChange={(value) =>
-                    setRulesDraft({
-                      ...rules,
-                      timeoutAction: value === "drop" ? "drop" : "forward",
-                    })
-                  }
-                >
-                  <SegmentedControlItem value="forward" label="Forward" />
-                  <SegmentedControlItem value="drop" label="Drop" />
-                </SegmentedControl>
-              </div>
-            </div>
-          </VStack>
-        </Card>
-
-        <InterceptFiltersPanel
-          filters={rules.filters}
-          onChange={(filters) => setRulesDraft({ ...rules, filters })}
-        />
-      </div>
-    </div>
+    <InterceptRulesView
+      rules={rules}
+      presets={presets}
+      dirty={rulesDirty}
+      timeoutError={rulesTimeoutError}
+      isSaving={isSaving}
+      onChange={setRulesDraft}
+      onDiscard={() => setRulesDraft(null)}
+      onSave={() => void saveRules()}
+    />
   )
 
   const renderAssistant = () => (
@@ -722,6 +721,15 @@ export default function InterceptScreen() {
             />
           </HStack>
         </div>
+        <InterceptPresetsBar
+          assistant={assistant}
+          presets={presets}
+          activePresetId={activePresetId}
+          onSelectPreset={(id) => selectPreset(id)}
+          onSavePreset={(preset) => updatePreset(preset)}
+          onCreatePreset={(name) => createPreset(name)}
+          onDeletePreset={(id) => deletePreset(id)}
+        />
         <InterceptAssistantPanel
           assistant={assistant}
           assistantDefaults={state.assistantDefaults}

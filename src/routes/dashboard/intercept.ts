@@ -61,6 +61,8 @@ const triggerAssistantSchema = z.object({
   model: z.string().max(256).optional(),
   /** Send every item to the model, ignoring this session's earlier results. */
   fresh: z.boolean().optional(),
+  /** Run with a specific saved preset instead of rule/active resolution. */
+  presetId: z.string().trim().max(128).optional(),
 })
 
 /**

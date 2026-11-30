@@ -126,6 +126,35 @@ export interface InterceptAssistantConfig {
   requestInstruction: string
   responseInstruction: string
 }
+/**
+ * Saved AI Assist scenario preset. Stores only model, reasoning effort,
+ * system prompt, and user prompt instructions — never autopilot, message
+ * types, or enabled/autoRun toggles.
+ */
+export interface InterceptAssistantPreset {
+  id: string
+  name: string
+  model: string
+  reasoningEffort: InterceptAssistantEffort
+  systemPrompt: string
+  instructionMode: InterceptInstructionMode
+  sharedInstruction: string
+  requestInstruction: string
+  responseInstruction: string
+}
+
+/**
+ * Rule that automatically selects a saved AI Assist preset when a held item
+ * matches its filter conditions. First enabled matching rule wins.
+ */
+export interface InterceptPresetRule {
+  id: string
+  name: string
+  enabled: boolean
+  matchMode: "all" | "any"
+  conditions: Array<InterceptFilterCondition>
+  presetId: string
+}
 
 export interface InterceptConfig {
   enabled: boolean
@@ -135,6 +164,12 @@ export interface InterceptConfig {
   timeoutAction: InterceptTimeoutAction
   filters: InterceptFilterConfig
   assistant: InterceptAssistantConfig
+  /** Saved AI Assist presets. */
+  assistantPresets?: Array<InterceptAssistantPreset>
+  /** Currently active preset ID (fallback when no preset rule matches). */
+  activeAssistantPresetId?: string | null
+  /** Ordered rules mapping filter conditions to an AI Assist preset. */
+  presetRules?: Array<InterceptPresetRule>
 }
 
 export type CanonicalProtocol =
@@ -299,6 +334,8 @@ export interface InterceptPendingItem {
   assistantError?: string
   /** New for every assistant run and reported problem, so each outcome is distinct. */
   assistantRunId?: string
+  /** Preset selected for this item (by a matching preset rule or active preset). */
+  assistantPresetName?: string
   /** Autopilot applied the assistant's changes and forwarded this item. */
   autopilot?: boolean
 }
@@ -326,6 +363,7 @@ export interface InterceptItemSummary {
   assistantOpCount: number
   assistantError?: string
   assistantRunId?: string
+  assistantPresetName?: string
   autopilot: boolean
 }
 
@@ -364,4 +402,7 @@ export const DEFAULT_INTERCEPT_CONFIG: InterceptConfig = {
     requestInstruction: "",
     responseInstruction: "",
   },
+  assistantPresets: [],
+  activeAssistantPresetId: null,
+  presetRules: [],
 }
