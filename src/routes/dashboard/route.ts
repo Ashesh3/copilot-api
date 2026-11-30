@@ -78,8 +78,10 @@ import {
   handleForwardAllIntercept,
   handleForwardInterceptItem,
   handleGetInterceptItem,
+  handleGetInterceptItemRequest,
   handleGetInterceptState,
   handleRejectInterceptAssistant,
+  handleRevertInterceptItem,
   handleTriggerInterceptAssistant,
   handleUpdateInterceptConfig,
 } from "./intercept"
@@ -259,6 +261,14 @@ dashboardRoutes.post("/api/intercept/drop-all", handleDropAllIntercept)
 dashboardRoutes.delete("/api/intercept/recent", handleClearInterceptRecent)
 dashboardRoutes.get("/api/intercept/items/:id", handleGetInterceptItem)
 dashboardRoutes.put("/api/intercept/items/:id", handleEditInterceptItem)
+dashboardRoutes.get(
+  "/api/intercept/items/:id/request",
+  handleGetInterceptItemRequest,
+)
+dashboardRoutes.post(
+  "/api/intercept/items/:id/revert",
+  handleRevertInterceptItem,
+)
 dashboardRoutes.post(
   "/api/intercept/items/:id/forward",
   handleForwardInterceptItem,

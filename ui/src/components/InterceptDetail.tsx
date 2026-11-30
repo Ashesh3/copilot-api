@@ -3,7 +3,8 @@ import type { TableColumn } from "@astryxdesign/core/Table"
 import { Badge } from "@astryxdesign/core/Badge"
 import { Banner } from "@astryxdesign/core/Banner"
 import { Button } from "@astryxdesign/core/Button"
-import { HStack } from "@astryxdesign/core/Stack"
+import { Skeleton } from "@astryxdesign/core/Skeleton"
+import { HStack, VStack } from "@astryxdesign/core/Stack"
 import { StatusDot } from "@astryxdesign/core/StatusDot"
 import { Switch } from "@astryxdesign/core/Switch"
 import { proportional } from "@astryxdesign/core/Table"
@@ -13,12 +14,13 @@ import { useEffect, useMemo, useRef, useState } from "react"
 
 import type {
   CanonicalItem,
-  InterceptPendingItem,
+  CanonicalView,
+  InterceptItemDetail,
   InterceptTimeoutAction,
 } from "../../../src/lib/intercept/types"
 
 import { PlayIcon, RefreshCwIcon, SparklesIcon, XIcon } from "../icons"
-import { ApiError, post, put } from "../lib/api"
+import { ApiError, get, post, put } from "../lib/api"
 import {
   formatCountdown,
   type InterceptDraft,
@@ -45,6 +47,11 @@ type DetailTab = "suggestion" | "messages" | "raw" | "headers" | "context"
 type DraftPayload =
   | { canonicalItems: Array<CanonicalItem>; baseRevision: number }
   | { body: string; baseRevision: number }
+
+type RequestView =
+  | { status: "idle" | "loading" }
+  | { status: "ready"; items: Array<CanonicalItem> }
+  | { status: "error"; message: string }
 
 const CONFLICT_MESSAGE =
   "This item changed on the server. Resolve the notice above your edits first."
@@ -92,12 +99,12 @@ function HoldCountdown({
 }
 
 export interface InterceptDetailProps {
-  item: InterceptPendingItem
+  item: InterceptItemDetail
   /** Unsaved edits for this item; the screen owns them so they outlive the inspector. */
   draft: InterceptDraft | undefined
   timeoutAction: InterceptTimeoutAction
   onDraftUpdate: (id: string, update: InterceptDraftUpdate) => void
-  onItemChange: (item: InterceptPendingItem) => void
+  onItemChange: (item: InterceptItemDetail) => void
   /** Refetches this item (and the queue) after the server reported it stale. */
   onReload: () => Promise<void>
   onResolved: () => Promise<void>
@@ -142,6 +149,12 @@ export function InterceptDetail({
     null,
   )
 
+  // The request behind a response is as large as the conversation, so it
+  // loads only when its tab opens, once per item.
+  const [requestView, setRequestView] = useState<RequestView>({
+    status: "idle",
+  })
+
   let activeTab = tab
   if (
     (tab === "suggestion" && !item.assistantSuggestion)
@@ -157,13 +170,21 @@ export function InterceptDetail({
     activeTab = "messages"
   }
 
+  // Parsing a large body is costly, so it is checked only while Raw shows it
+  // or a raw draft may be sent.
+  const checksRaw = !isText && (activeTab === "raw" || draft?.source === "raw")
   const rawDiagnostic = useMemo(() => {
-    if (isText) return null
+    if (!checksRaw) return null
     // Responses (including upstream errors) need not look like a request.
     if (item.phase === "response") return responseJsonDiagnostic(rawBody)
     const result = validateReplayDocument(rawBody)
     return result.ok ? null : result.diagnostic
-  }, [isText, item.phase, rawBody])
+  }, [checksRaw, item.phase, rawBody])
+
+  let bodyClass = "intercept-detail-body"
+  if (activeTab === "raw") bodyClass += " is-fill"
+  else if (activeTab === "messages" || activeTab === "context")
+    bodyClass += " is-list"
 
   const headerRows = useMemo<Array<HeaderRow>>(
     () =>
@@ -222,10 +243,7 @@ export function InterceptDetail({
       : { body: draft.body, baseRevision: draft.baseRevision }
     updateDraft((prev) => prev && { ...prev, savingEdits: sentEdits })
     try {
-      const updated = await put<InterceptPendingItem>(
-        itemPath(item.id),
-        payload,
-      )
+      const updated = await put<InterceptItemDetail>(itemPath(item.id), payload)
       // Edits typed while the save was in flight stay dirty, now based on
       // the body the server acknowledged.
       updateDraft((prev) => {
@@ -263,15 +281,28 @@ export function InterceptDetail({
     setIsActing(true)
     try {
       onItemChange(
-        await put<InterceptPendingItem>(itemPath(item.id), {
-          body: item.originalBody,
-        }),
+        await post<InterceptItemDetail>(itemPath(item.id, "/revert")),
       )
     } catch (err) {
       reportError(err, "Could not revert")
     } finally {
       setIsActing(false)
     }
+  }
+
+  function loadRequest() {
+    setRequestView({ status: "loading" })
+    get<{ canonical: CanonicalView }>(itemPath(item.id, "/request"))
+      .then(({ canonical }) =>
+        setRequestView({ status: "ready", items: canonical.items }),
+      )
+      .catch((err: unknown) =>
+        setRequestView({
+          status: "error",
+          message:
+            err instanceof Error ? err.message : "Could not load the request",
+        }),
+      )
   }
 
   async function forward() {
@@ -335,7 +366,7 @@ export function InterceptDetail({
     setAssistantRun(fresh ? "fresh" : "cached")
     try {
       if (!(await commitDraft())) return
-      const updated = await post<InterceptPendingItem>(
+      const updated = await post<InterceptItemDetail>(
         itemPath(item.id, "/assistant"),
         fresh ? { fresh: true } : undefined,
       )
@@ -353,7 +384,7 @@ export function InterceptDetail({
     setIsActing(true)
     try {
       onItemChange(
-        await post<InterceptPendingItem>(
+        await post<InterceptItemDetail>(
           itemPath(item.id, "/assistant/apply"),
           request,
         ),
@@ -373,9 +404,7 @@ export function InterceptDetail({
   async function rejectSuggestion() {
     try {
       onItemChange(
-        await post<InterceptPendingItem>(
-          itemPath(item.id, "/assistant/reject"),
-        ),
+        await post<InterceptItemDetail>(itemPath(item.id, "/assistant/reject")),
       )
     } catch (err) {
       reportError(err, "Could not dismiss the suggestion")
@@ -384,6 +413,7 @@ export function InterceptDetail({
 
   function handleTabChange(next: string) {
     const nextTab = next as DetailTab
+    if (nextTab === "context" && requestView.status === "idle") loadRequest()
     // Opening the other editor from any tab first saves the draft, so the
     // destination shows (and Forward sends) the same document.
     const opensOtherEditor =
@@ -502,18 +532,43 @@ export function InterceptDetail({
         )
       }
       case "context": {
-        return item.requestContext ?
+        if (requestView.status === "ready") {
+          return (
             <>
               <Text type="supporting">
                 The request that produced this response. Read-only.
               </Text>
               <StructuredMessageEditor
-                items={item.requestContext.canonical.items}
+                items={requestView.items}
                 readOnly
                 editable={false}
               />
             </>
-          : null
+          )
+        }
+        if (requestView.status === "error") {
+          return (
+            <Banner
+              status="error"
+              title="Could not load the request"
+              description={requestView.message}
+              endContent={
+                <Button
+                  label="Retry"
+                  size="sm"
+                  variant="secondary"
+                  onClick={loadRequest}
+                />
+              }
+            />
+          )
+        }
+        return (
+          <VStack gap={3} width="100%">
+            <Skeleton height={36} />
+            <Skeleton height={240} index={1} />
+          </VStack>
+        )
       }
       default: {
         return (
@@ -694,13 +749,7 @@ export function InterceptDetail({
         : null}
       </div>
 
-      <div
-        className={
-          activeTab === "raw" ?
-            "intercept-detail-body is-fill"
-          : "intercept-detail-body"
-        }
-      >
+      <div className={bodyClass}>
         {hasConflict && draft.source === "structured" ?
           <Banner
             status="warning"

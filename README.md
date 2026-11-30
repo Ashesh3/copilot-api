@@ -896,6 +896,13 @@ required, so set `COPILOT_ADMIN_ORIGIN` behind a proxy) and polls while it is
 disconnected. A reverse proxy must pass WebSocket upgrades for that path; the
 nginx public-domain template has a location for it.
 
+Items can hold thousands of messages and tool blocks, so the Intercept page
+renders only the messages in view and the queue and history lists a page at a
+time; scrolling renders the rest. Browser find sees only rendered messages, so
+the message list has its own Find (Enter and Shift+Enter step through
+matches). A held response's triggering request, often the largest payload,
+loads only when its Request tab opens, and Revert runs on the server.
+
 AI Assist sends a selected model a system prompt, the operator's user message,
 and a structured view of the held item: message text, tool calls, and tool
 results, with supported plaintext documents included and binary, signed,
