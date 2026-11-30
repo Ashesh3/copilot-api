@@ -30,6 +30,9 @@ export const ASSISTANT_RESPONSE_CONTRACT = [
 ].join("\n")
 
 const REPLY_EXCERPT_LENGTH = 600
+// A correction retry replays only the latest rejected reply, cut to this
+// length, so retries stay within a fixed margin of the first prompt.
+const REJECTED_REPLY_LENGTH = 8_000
 
 /** Formats a model reply error with a truncated excerpt for operators/logs. */
 export function formatBadReplyError(
@@ -44,11 +47,18 @@ export function formatBadReplyError(
   return `${errorMessage}\nModel reply: ${excerpt || "(empty)"}`
 }
 
+/** A rejected reply as replayed to the model before its correction feedback. */
+export function rejectedReplyText(reply: string): string {
+  const text = reply.trim()
+  if (text.length <= REJECTED_REPLY_LENGTH) return text || "(empty)"
+  return `${text.slice(0, REJECTED_REPLY_LENGTH)}\n[${text.length - REJECTED_REPLY_LENGTH} more characters not shown]`
+}
+
 /** Follow-up prompt telling the model why its previous diff could not be applied. */
 export function buildCorrectionFeedback(errorMessage: string): string {
   return [
     `Your previous reply could not be applied: ${errorMessage}`,
-    "Fix this mistake and return ONLY the corrected compact JSON object matching the required format (no prose, no code fences).",
+    "Reply again with the complete corrected JSON object in the required format (no prose, no code fences). It replaces your previous reply entirely: include every operation you still intend to apply, not only the one that failed.",
     "Remember: for `edit` ops, `find` must match a unique substring in that item (include more surrounding context if it appeared more than once). For native web tool calls/results, preserve existing JSON object keys and `type` fields.",
   ].join("\n")
 }

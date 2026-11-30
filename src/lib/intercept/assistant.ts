@@ -22,6 +22,7 @@ import {
   buildCorrectionFeedback,
   DEFAULT_ASSISTANT_SYSTEM_PROMPT,
   formatBadReplyError,
+  rejectedReplyText,
 } from "./assistant-prompt"
 import {
   applyCanonicalDiffOps,
@@ -642,16 +643,28 @@ export function validateAssistantMessageTypeOperations(
 }
 
 const MAX_CORRECTION_RETRIES = 3
+
+/** Errors a corrected reply can fix: the reply, not the gateway, was wrong. */
+function isRecoverable(
+  error: unknown,
+): error is AssistantDiffError | CanonicalEditError {
+  return (
+    error instanceof AssistantDiffError || error instanceof CanonicalEditError
+  )
+}
+
+interface AssistantPreview {
+  previewBody: string | null
+  previewCanonical: CanonicalView | null
+}
+
 interface ModelAnswer {
   model: string
   summary: string
   operations: Array<AssistantDiffOp>
   /** Combined reused + new operations validated and previewed. */
   combined: Array<AssistantDiffOp>
-  written: {
-    previewBody: string | null
-    previewCanonical: CanonicalView | null
-  }
+  written: AssistantPreview
   /** Ids of the items the model was shown and may have changed. */
   shown: ReadonlyArray<string>
   /** Ids of the read-only context items the model was shown. */
@@ -676,7 +689,9 @@ async function askModel(
     context: plan.context,
     notes: planNotes(plan, config),
   })
-  const history: Array<AssistantTurn> = []
+  // Only the latest rejected reply and its feedback are replayed, so a retry
+  // is never more than a bounded margin larger than the first prompt.
+  let history: ReadonlyArray<AssistantTurn> = []
   const effort =
     config.reasoningEffort === "default" ? undefined : config.reasoningEffort
 
@@ -711,19 +726,16 @@ async function askModel(
         shownContext: prompt.shownContext,
       }
     } catch (error) {
-      const recoverable =
-        error instanceof AssistantDiffError
-        || error instanceof CanonicalEditError
-      if (!recoverable) throw error
+      if (!isRecoverable(error)) throw error
       if (attempt === MAX_CORRECTION_RETRIES || options.signal?.aborted) {
         throw new AssistantDiffError(
           formatBadReplyError(error.message, reply.content),
         )
       }
-      history.push(
-        { role: "assistant", content: reply.content || "(empty)" },
+      history = [
+        { role: "assistant", content: rejectedReplyText(reply.content) },
         { role: "user", content: buildCorrectionFeedback(error.message) },
-      )
+      ]
     }
   }
   throw new AssistantDiffError("AI Assist failed after maximum retries.")
@@ -803,7 +815,7 @@ export function previewAssistantChanges(
   item: InterceptPendingItem,
   operations: ReadonlyArray<AssistantDiffOp>,
   config: InterceptAssistantConfig,
-): { previewBody: string | null; previewCanonical: CanonicalView | null } {
+): AssistantPreview {
   if (operations.length === 0) {
     return { previewBody: null, previewCanonical: null }
   }
@@ -828,6 +840,26 @@ export function previewAssistantChanges(
   return { previewBody, previewCanonical }
 }
 
+/** The reused changes alone, previewed; undefined when they no longer apply. */
+function previewReused(
+  item: InterceptPendingItem,
+  plan: AssistantPlan,
+  config: InterceptAssistantConfig,
+): AssistantPreview | undefined {
+  try {
+    validateDiffOps(item.canonical.items, plan.reused)
+    validateAssistantMessageTypeOperations(
+      item.canonical.items,
+      plan.reused,
+      config,
+    )
+    return previewAssistantChanges(item, plan.reused, config)
+  } catch (error) {
+    if (isRecoverable(error)) return undefined
+    throw error
+  }
+}
+
 /**
  * Propose changes for a held item. Items of the selected message types that
  * this conversation already handled in this session reuse their earlier
@@ -844,7 +876,14 @@ export async function runInterceptAssistant(
     )
   }
   const scope = assistantRunScope(options)
-  const plan = planAssistantRun(options, scope)
+  let plan = planAssistantRun(options, scope)
+  // The model never sees reused changes, so it could not correct them: when
+  // they no longer apply on their own, every item is reviewed afresh.
+  let written = previewReused(item, plan, options.config)
+  if (!written) {
+    plan = planAssistantRun({ ...options, fresh: true }, scope)
+    written = { previewBody: null, previewCanonical: null }
+  }
 
   let model = runModel(options)
   let summary =
@@ -852,10 +891,6 @@ export async function runInterceptAssistant(
       `Reused earlier results for ${plan.reusedItemCount} items`
     : "No items of the selected message types to review"
   let operations = plan.reused
-  let written: {
-    previewBody: string | null
-    previewCanonical: CanonicalView | null
-  }
   let answer: ModelAnswer | undefined
   if (plan.fresh.length > 0) {
     answer = await askModel(options, plan)
@@ -863,13 +898,6 @@ export async function runInterceptAssistant(
     summary = answer.summary
     operations = answer.combined
     written = answer.written
-  } else {
-    validateAssistantMessageTypeOperations(
-      item.canonical.items,
-      operations,
-      options.config,
-    )
-    written = previewAssistantChanges(item, operations, options.config)
   }
   if (answer && cache && scope) {
     rememberAnswer(cache, {

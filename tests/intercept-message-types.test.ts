@@ -554,6 +554,105 @@ test("an ambiguous edit is sent back to the model, which corrects it", async () 
   expect(suggestion.previewBody).toContain("first bar and second foo")
 })
 
+function editCall(summary: string, find: string, replace: string): string {
+  return JSON.stringify({
+    summary,
+    operations: [{ op: "edit", id: "in-0", find, replace }],
+  })
+}
+
+test("a reply that cannot be written back is corrected; only the latest rejection is replayed", async () => {
+  replies.push(
+    // Valid JSON arguments, but a native web call keeps its `type`.
+    editCall("Retyped.", '"type": "search"', '"type": "open_page"'),
+    editCall("Missing.", "not in the call", "x"),
+    editCall("Fixed.", "native-query-only", "native-query-fixed"),
+  )
+  const suggestion = await runInterceptAssistant({
+    item: held(),
+    config: config(["web_search_call"]),
+  })
+
+  expect(prompts).toHaveLength(3)
+  expect(prompts[1]).toContain("structure and value types must be preserved")
+  expect(prompts[1]).toContain("Retyped.")
+  expect(prompts[1]).toContain("include every operation you still intend")
+  expect(prompts[2]).toContain("Missing.")
+  expect(prompts[2]).not.toContain("Retyped.")
+  expect(suggestion.summary).toBe("Fixed.")
+  expect(suggestion.previewBody).toContain("native-query-fixed")
+})
+
+test("no correction is requested once the run is aborted", async () => {
+  const controller = new AbortController()
+  const serve = globalThis.fetch
+  globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+    const response = await serve(...args)
+    controller.abort()
+    return response
+  }) as typeof fetch
+  replies.push("not json", '{"summary":"Late.","operations":[]}')
+  const error = await runInterceptAssistant({
+    item: held(),
+    config: config(["web_search_call"]),
+    signal: controller.signal,
+  }).catch((failure: unknown) => failure)
+
+  expect(error).toBeInstanceOf(Error)
+  expect(prompts).toHaveLength(1)
+})
+
+test("a reused change that no longer writes back is reviewed afresh", async () => {
+  const cache = new AssistantSessionCache()
+  const later = held()
+  // The same call before its results arrived: no result item yet.
+  const body = JSON.stringify({
+    model: "client-model",
+    input: [
+      {
+        type: "web_search_call",
+        id: "ws_types",
+        status: "completed",
+        action: { type: "search", query: "native-query-only" },
+      },
+    ],
+  })
+  const earlier = {
+    ...later,
+    originalBody: body,
+    currentBody: body,
+    canonical: parseCanonicalView({
+      path: "/responses",
+      phase: "request",
+      body,
+    }),
+  }
+  replies.push(
+    JSON.stringify({
+      summary: "Dropped the call.",
+      operations: [{ op: "delete", id: "in-0" }],
+    }),
+  )
+  const first = await runInterceptAssistant({
+    item: earlier,
+    config: config(["web_search_call"]),
+    cache,
+  })
+  expect(first.operations).toEqual([{ op: "delete", id: "in-0" }])
+
+  // Deleting the call now also drops its unselected result, so the cached
+  // deletion cannot apply; the model sees the call again instead.
+  const second = await runInterceptAssistant({
+    item: later,
+    config: config(["web_search_call"]),
+    cache,
+  })
+  expect(prompts).toHaveLength(2)
+  expect(prompts[1]).toContain("native-query-only")
+  expect(second.reusedItemCount).toBe(0)
+  expect(second.operations).toEqual([])
+})
+
 function documentPrompt(content: Array<unknown>): string {
   const body = JSON.stringify({
     model: "client-model",
