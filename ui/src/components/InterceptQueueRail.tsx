@@ -8,6 +8,7 @@ import {
 import { HStack } from "@astryxdesign/core/Stack"
 import { StatusDot } from "@astryxdesign/core/StatusDot"
 import { Text } from "@astryxdesign/core/Text"
+import { memo, useEffect, useRef, useState } from "react"
 
 import type {
   InterceptItemSummary,
@@ -26,6 +27,9 @@ import { ConfirmButton, RelTime } from "./common"
 
 export type QueueView = "pending" | "recent"
 
+/** Rows rendered at first, and added each time the list nears its end. */
+const PAGE_SIZE = 50
+
 interface InterceptQueueRailProps {
   view: QueueView
   onViewChange: (view: QueueView) => void
@@ -43,17 +47,21 @@ interface InterceptQueueRailProps {
   onClearHistory: () => Promise<void>
 }
 
-function QueueRow({
+const QueueRow = memo(function QueueRow({
   item,
   isSelected,
   hasDraft,
-  now,
+  clock,
   onSelect,
 }: {
   item: InterceptItemSummary
   isSelected: boolean
   hasDraft: boolean
-  now: number
+  /**
+   * The time the row shows is as of this clock: each second for a held
+   * item's countdown, each minute for a resolved item's age.
+   */
+  clock: number
   onSelect: (id: string) => void
 }) {
   // The Autopilot status already accounts for any assistant edits; skip the extra flag.
@@ -83,7 +91,7 @@ function QueueRow({
           </span>
           <span className="intercept-row-time">
             {item.status === "pending" ?
-              formatCountdown(item.expiresAtMs - now)
+              formatCountdown(item.expiresAtMs - clock)
             : <RelTime ts={item.createdAt} />}
           </span>
         </span>
@@ -119,7 +127,7 @@ function QueueRow({
       }
     />
   )
-}
+})
 
 export function InterceptQueueRail({
   view,
@@ -139,6 +147,35 @@ export function InterceptQueueRail({
   const now = useNow()
   const items = view === "pending" ? pending : recent
   const draftCount = pending.filter((item) => draftIds.has(item.id)).length
+  const minute = Math.floor(now / 60_000) * 60_000
+
+  // Long lists render a page at a time; nearing the end renders the next.
+  // A selected row beyond the page renders on its own after it, never the
+  // rows between.
+  const [page, setPage] = useState({ view, count: PAGE_SIZE })
+  const pageCount = page.view === view ? page.count : PAGE_SIZE
+  const shownCount = Math.min(items.length, pageCount)
+  const shown = items.slice(0, shownCount)
+  const selectedIndex = items.findIndex((item) => item.id === selectedId)
+  if (selectedIndex >= shownCount) shown.push(items[selectedIndex])
+  const hasMore = shownCount < items.length
+  const listRef = useRef<HTMLDivElement>(null)
+  const moreRef = useRef<HTMLDivElement>(null)
+  // `hasMore` too: a live list that grows past a page mounts the sentinel
+  // without changing `shownCount`.
+  useEffect(() => {
+    const more = moreRef.current
+    if (!more) return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting))
+          setPage({ view, count: shownCount + PAGE_SIZE })
+      },
+      { root: listRef.current, rootMargin: "240px 0px" },
+    )
+    observer.observe(more)
+    return () => observer.disconnect()
+  }, [hasMore, shownCount, view])
 
   let emptyText = "Nothing has been intercepted yet."
   if (view === "pending") {
@@ -171,24 +208,31 @@ export function InterceptQueueRail({
         </SegmentedControl>
       </div>
 
-      <div className="intercept-rail-list">
+      <div ref={listRef} className="intercept-rail-list">
         {items.length === 0 ?
           <div className="intercept-rail-empty">
             <Text type="supporting">{emptyText}</Text>
           </div>
         : <List density="compact" hasDividers>
-            {items.map((item) => (
+            {shown.map((item) => (
               <QueueRow
                 key={item.id}
                 item={item}
                 isSelected={item.id === selectedId}
                 hasDraft={draftIds.has(item.id)}
-                now={now}
+                clock={item.status === "pending" ? now : minute}
                 onSelect={onSelect}
               />
             ))}
           </List>
         }
+        {hasMore ?
+          <div ref={moreRef} className="intercept-rail-more">
+            <Text type="supporting">
+              Showing {shown.length} of {items.length}
+            </Text>
+          </div>
+        : null}
       </div>
 
       <div className="intercept-rail-foot">

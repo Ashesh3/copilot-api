@@ -340,6 +340,22 @@ export interface InterceptPendingItem {
   autopilot?: boolean
 }
 
+/**
+ * An item as the dashboard loads it. Its original body and the payload of the
+ * request that produced it can each be as large as the whole conversation, so
+ * they stay on the server: the request loads when its tab opens, and Revert
+ * runs on the server.
+ */
+export type InterceptItemDetail = Omit<
+  InterceptPendingItem,
+  "originalBody" | "requestContext"
+> & {
+  requestContext?: Omit<
+    NonNullable<InterceptPendingItem["requestContext"]>,
+    "body" | "canonical"
+  >
+}
+
 export interface InterceptItemSummary {
   id: string
   phase: InterceptPhase

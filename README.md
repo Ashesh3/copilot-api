@@ -935,6 +935,13 @@ can match), no web search or page read happens out of its sight:
   deciding whether to run search in the gateway, conditions on headers and
   the final request body count as matching.
 
+Items can hold thousands of messages and tool blocks, so the Intercept page
+renders only the messages in view and the queue and history lists a page at a
+time; scrolling renders the rest. Browser find sees only rendered messages, so
+the message list has its own Find (Enter and Shift+Enter step through
+matches). A held response's triggering request, often the largest payload,
+loads only when its Request tab opens, and Revert runs on the server.
+
 AI Assist sends a selected model a system prompt, the operator's user message,
 and a structured view of the held item: message text, tool calls, and tool
 results, with supported plaintext documents included and binary, signed,
@@ -944,7 +951,10 @@ keeping the original wire types, IDs and replay state. Custom tool text uses
 an editable JSON `input` wrapper; it is written back as native text, not
 converted into a function call. Known native shell, patch and computer actions
 also retain their original wrappers. Native structured edits preserve JSON
-keys, array shape and value types; protected fields cannot be changed through
+keys, `type` fields and value types; only non-empty arrays whose entries all
+share one string, number or boolean type (and hold no protected placeholders)
+may change length, with entries of that type, while other arrays keep their
+length. Protected fields cannot be changed through
 those projections. Unrecognized native variants remain read-only rather than
 being rebuilt into a different tool type. Any model the Chat Completions route can serve is available,
 including Copilot models reached only through the Responses or Messages APIs.

@@ -12,15 +12,22 @@ import { StatusDot } from "@astryxdesign/core/StatusDot"
 import { Switch } from "@astryxdesign/core/Switch"
 import { Tab, TabList } from "@astryxdesign/core/TabList"
 import { Text } from "@astryxdesign/core/Text"
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react"
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 
 import type {
   InterceptAssistantConfig,
   InterceptAssistantPreset,
   InterceptConfig,
   InterceptDirection,
+  InterceptItemDetail,
   InterceptItemSummary,
-  InterceptPendingItem,
   InterceptSnapshot,
 } from "../../../src/lib/intercept/types"
 
@@ -124,11 +131,12 @@ export default function InterceptScreen() {
   const [view, setView] = useState<ScreenView>("traffic")
   const [queueView, setQueueView] = useState<QueueView>("pending")
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [detail, setDetail] = useState<InterceptPendingItem | null>(null)
+  const [detail, setDetail] = useState<InterceptItemDetail | null>(null)
   const [detailVersion, setDetailVersion] = useState(0)
   // Unsaved payload edits per held item. The store outlives this screen, so
   // switching items, lists, views, or dashboard sections never discards them.
   const drafts = useInterceptDrafts()
+  const draftIds = useMemo(() => new Set(drafts.keys()), [drafts])
   const [rulesDraft, setRulesDraft] = useState<InterceptRulesDraft | null>(null)
   const [assistantDraft, setAssistantDraft] =
     useState<InterceptAssistantConfig | null>(null)
@@ -195,7 +203,7 @@ export default function InterceptScreen() {
   }, [refresh])
 
   /** Edit responses for an item that is no longer selected are dropped. */
-  const handleItemChange = useCallback((item: InterceptPendingItem) => {
+  const handleItemChange = useCallback((item: InterceptItemDetail) => {
     if (item.id !== effectiveIdRef.current) return
     detailWriteRef.current += 1
     setDetail(item)
@@ -361,7 +369,7 @@ export default function InterceptScreen() {
     if (effectiveId === undefined) return
     let isCurrent = true
     const writeAtStart = detailWriteRef.current
-    get<InterceptPendingItem>(`${API}/items/${encodeURIComponent(effectiveId)}`)
+    get<InterceptItemDetail>(`${API}/items/${encodeURIComponent(effectiveId)}`)
       .then((item) => {
         if (isCurrent && writeAtStart === detailWriteRef.current) {
           setDetail(item)
@@ -758,7 +766,7 @@ export default function InterceptScreen() {
           recent={state.recent}
           selectedId={effectiveId}
           onSelect={setSelectedId}
-          draftIds={new Set(drafts.keys())}
+          draftIds={draftIds}
           stats={state.stats}
           isIntercepting={config.enabled}
           isActing={isActing}
