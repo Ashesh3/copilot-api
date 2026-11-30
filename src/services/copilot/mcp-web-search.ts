@@ -17,6 +17,7 @@ import {
 } from "~/lib/account-routing-selection"
 import { getAccountsService } from "~/lib/accounts-service"
 import { LocalHTTPError } from "~/lib/error"
+import { isInterceptControlError } from "~/lib/intercept/items"
 import {
   interceptLogicalSend,
   interceptUpstreamSend,
@@ -439,6 +440,7 @@ const executeWebSearchTurn = async (
   } catch (error: unknown) {
     if (
       isConversationOwnershipError(error)
+      || isInterceptControlError(error)
       || signal?.aborted
       || (error instanceof Error && error.name === "AbortError")
     ) {

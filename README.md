@@ -923,13 +923,17 @@ can match), no web search or page read happens out of its sight:
 - A web tool an upstream would still run inside its own call (Responses
   `web_search`, Anthropic `web_search_*` and `web_fetch_*` server tools,
   Chat `web_search_options`) is removed from the request, with any tool choice
-  that forced it. The gateway's page reader, itself a held request, is the
-  only request that keeps Copilot's hosted search.
+  that forced it, including one an operator's edit adds. The gateway's page
+  reader, itself a held request, is the only request that keeps Copilot's
+  hosted search.
 - Each step is matched by the filters on its own. A session filter covers
-  every step of a client's request. A model filter sees the model each step
-  calls: the page read calls a GitHub reader model and the MCP search names
-  none, but the request that carries their result to the filtered model is
-  held.
+  every step of a client's request; for a Responses request whose search the
+  gateway runs, body filters also match the client's own request, so they
+  cover its steps too. A model filter sees the model each step calls: the
+  page read calls a GitHub reader model and the MCP search names none, but
+  the request that carries their result to the filtered model is held. While
+  deciding whether to run search in the gateway, conditions on headers and
+  the final request body count as matching.
 
 AI Assist sends a selected model a system prompt, the operator's user message,
 and a structured view of the held item: message text, tool calls, and tool

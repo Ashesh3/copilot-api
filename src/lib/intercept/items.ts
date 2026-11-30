@@ -278,6 +278,26 @@ export function replayConflictError(): LocalHTTPError {
   )
 }
 
+const INTERCEPT_CONTROL_CODES = new Set([
+  "intercept_dropped",
+  "intercept_replay_conflict",
+])
+
+/**
+ * An operator's drop or a refused replay: the client receives it as is, so
+ * work that catches transport failures must let it through.
+ */
+export function isInterceptControlError(error: unknown): boolean {
+  if (!(error instanceof LocalHTTPError)) return false
+  const detail = error.clientBody.error
+  return (
+    detail !== null
+    && typeof detail === "object"
+    && "code" in detail
+    && INTERCEPT_CONTROL_CODES.has(String(detail.code))
+  )
+}
+
 /** The `stream` flag of a JSON request body, or undefined when it is not JSON. */
 export function requestStreamFlag(body: string): boolean | undefined {
   try {

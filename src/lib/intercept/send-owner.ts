@@ -48,6 +48,8 @@ export interface SentRequest {
   body: unknown
   snapshot?: InterceptRequestSnapshot
   signal?: AbortSignal | null
+  /** The client's own request body, which the filters also match. */
+  alsoMatch?: string
 }
 
 type Settle = (response: Response) => Promise<Response>

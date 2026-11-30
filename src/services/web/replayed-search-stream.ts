@@ -1,5 +1,3 @@
-import { withSentBodies } from "~/lib/intercept/upstream"
-
 import type { PreparedManagedWebTools } from "./tool-context"
 import type {
   ManagedWebDispatch,
@@ -102,14 +100,8 @@ async function continueRound(
     completed,
     protocol: "responses",
   })
-  let sent: string | undefined
-  const next = await withSentBodies(
-    (body) => {
-      sent = body
-    },
-    async () => await dispatch.send(payload),
-  )
-  return { next, approved: approvedCompletions(completed, sent) }
+  const next = await dispatch.send(payload)
+  return { next, approved: approvedCompletions(completed, dispatch.sentBody()) }
 }
 
 /** Stream a round's held items, the answered calls replaced in place. */

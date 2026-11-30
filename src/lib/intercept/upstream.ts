@@ -51,6 +51,8 @@ export interface UpstreamSend {
    * other request, with those tools kept.
    */
   ownsWebTools?: boolean
+  /** The client's own request body, which the filters also match. */
+  alsoMatch?: string
 }
 
 type TextSend = UpstreamSend & { body: string }
@@ -123,6 +125,7 @@ function snapshotOf(sent: SentRequest): InterceptRequestSnapshot {
     body,
     headers: {},
     sessionId: getClientSessionId(),
+    ...(sent.alsoMatch === undefined ? {} : { alsoMatch: sent.alsoMatch }),
   }
 }
 
@@ -164,42 +167,107 @@ async function bodyToSend(
 }
 
 /**
+ * The client's own request while the gateway works for it: the filters
+ * match it besides each rewritten send, so a request selected by its
+ * original text keeps every step that serves it.
+ */
+const matchSubject = new AsyncLocalStorage<string>()
+
+/**
+ * Run `work` with `body` as the client's own request for the filters. A
+ * stream it returns keeps that scope while it is read, since later rounds
+ * run as the client reads them.
+ */
+export async function withInterceptMatchBody<T>(
+  body: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  const result = await matchSubject.run(body, work)
+  return isAsyncIterable(result) ? (inMatchScope(body, result) as T) : result
+}
+
+function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
+  return (
+    typeof value === "object" && value !== null && Symbol.asyncIterator in value
+  )
+}
+
+function inMatchScope(
+  body: string,
+  source: AsyncIterable<unknown>,
+): AsyncIterable<unknown> {
+  return {
+    [Symbol.asyncIterator]() {
+      const iterator = source[Symbol.asyncIterator]()
+      return {
+        next: async () =>
+          await matchSubject.run(body, async () => await iterator.next()),
+        return: async (value?: unknown) =>
+          await matchSubject.run(
+            body,
+            async () =>
+              (await iterator.return?.(value)) ?? { done: true, value },
+          ),
+      }
+    },
+  }
+}
+
+/** Whether Intercept is on for sends made now. */
+export function interceptActive(): boolean {
+  return !isInterceptBypassed() && interceptEngine.isEnabled()
+}
+
+/**
  * Whether Intercept may hold a Copilot request to `path` with `payload`, or
- * its response, so work it could not see must happen as sends it can.
+ * its response, so work it could not see must happen as sends it can. The
+ * headers and the final wire body are not known yet, so conditions on them
+ * count as matching.
  */
 export function interceptMayHold(
   path: string,
   payload: { model?: unknown },
 ): boolean {
   if (isInterceptBypassed() || !interceptEngine.isEnabled()) return false
-  return interceptEngine.mayHold({
-    path,
-    upstream: "copilot",
-    model: typeof payload.model === "string" ? payload.model : undefined,
-    sessionId: getClientSessionId(),
-    headers: {},
-    requestBody: JSON.stringify(payload),
-  })
+  return interceptEngine.mayHold(
+    {
+      path,
+      upstream: "copilot",
+      model: typeof payload.model === "string" ? payload.model : undefined,
+      sessionId: getClientSessionId(),
+      headers: {},
+      requestBody: "",
+    },
+    { unknown: ["header", "requestBody"] },
+  )
 }
 
 /**
  * An upstream runs its own web tools inside one call, out of Intercept's
- * sight, so traffic Intercept may hold goes without them. The gateway runs
- * search itself in that case (see `createResponses`), as separate sends.
+ * sight, so traffic Intercept may hold goes without them, whether the client
+ * or an operator's edit asked for them. The gateway runs search itself in
+ * that case (see `createResponses`), as separate sends.
  */
-function withoutUnseenWebTools(request: UpstreamSend, body: string): string {
+function withoutUnseenWebTools(
+  request: UpstreamSend,
+  body: string,
+  alsoMatch: string | undefined,
+): string {
   if (request.ownsWebTools || !interceptEngine.isEnabled()) return body
   const stripped = withoutUpstreamWebTools(body)
   if (stripped === body) return body
-  const mayHold = interceptEngine.mayHold({
-    path: request.path,
-    upstream: request.upstream,
-    providerId: request.providerId,
-    model: extractModelFromBody(body) || request.model,
-    sessionId: getClientSessionId(),
-    headers: request.headers,
-    requestBody: body,
-  })
+  const mayHold = interceptEngine.mayHold(
+    {
+      path: request.path,
+      upstream: request.upstream,
+      providerId: request.providerId,
+      model: extractModelFromBody(body) || request.model,
+      sessionId: getClientSessionId(),
+      headers: request.headers,
+      requestBody: body,
+    },
+    { alsoMatch },
+  )
   return mayHold ? stripped : body
 }
 
@@ -214,6 +282,48 @@ export async function withSentBodies<T>(
   work: () => Promise<T>,
 ): Promise<T> {
   return await sentBodyListener.run(onSent, work)
+}
+
+/**
+ * The send as it goes out: without unseen web tools, decided or replayed by
+ * Intercept, and carrying the client's own body for the filters.
+ */
+async function decideSend(
+  request: UpstreamSend,
+  owner: SendOwner | undefined,
+): Promise<SentRequest> {
+  const { body: requestBody } = request
+  const subject = request.alsoMatch ?? matchSubject.getStore()
+  const outgoing =
+    typeof requestBody === "string" ?
+      withoutUnseenWebTools(request, requestBody, subject)
+    : requestBody
+  // The filters also match the body before the gateway rewrote it.
+  const alsoMatch =
+    subject ?? (outgoing === requestBody ? undefined : (requestBody as string))
+  const sent: SentRequest = {
+    ...request,
+    body: outgoing,
+    ...(alsoMatch === undefined ? {} : { alsoMatch }),
+  }
+  if (
+    typeof outgoing !== "string"
+    || (!owner?.decision && !interceptEngine.isEnabled())
+  )
+    return sent
+  const decided = await bodyToSend(owner, {
+    ...request,
+    body: outgoing,
+    alsoMatch,
+  })
+  // An approved edit, or a replayed one, gets the same guard.
+  const approved = withoutUnseenWebTools(request, decided.body, alsoMatch)
+  sent.body = approved
+  sent.snapshot =
+    decided.snapshot && approved !== decided.body ?
+      { ...decided.snapshot, body: approved }
+    : decided.snapshot
+  return sent
 }
 
 /**
@@ -233,22 +343,8 @@ export async function interceptUpstreamSend(
     return await send(undefined)
   }
   const owner = ownerStorage.getStore()
-  const sent: SentRequest = { ...request }
-  const { body: requestBody } = request
-  const outgoing =
-    typeof requestBody === "string" ?
-      withoutUnseenWebTools(request, requestBody)
-    : requestBody
-  sent.body = outgoing
-  if (
-    typeof outgoing === "string"
-    && (owner?.decision || interceptEngine.isEnabled())
-  ) {
-    const decided = await bodyToSend(owner, { ...request, body: outgoing })
-    sent.body = decided.body
-    sent.snapshot = decided.snapshot
-  }
-  const body = sent.body === requestBody ? undefined : (sent.body as string)
+  const sent = await decideSend(request, owner)
+  const body = sent.body === request.body ? undefined : (sent.body as string)
   if (typeof sent.body === "string") sentBodyListener.getStore()?.(sent.body)
   if (owner) {
     // Recorded even while Intercept is off, so turning it on mid-send still

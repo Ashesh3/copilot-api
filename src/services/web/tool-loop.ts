@@ -1,3 +1,4 @@
+import { interceptActive, withSentBodies } from "~/lib/intercept/upstream"
 import { captureRequestUsageObserver } from "~/lib/request-usage"
 
 import type {
@@ -19,7 +20,7 @@ import {
   modelAllowsWebTools,
 } from "./model-capabilities"
 import { completeReplayedBufferedRequest } from "./replayed-search-stream"
-import { prepareManagedWebTools, webToolError } from "./tool-context"
+import { isRecord, prepareManagedWebTools, webToolError } from "./tool-context"
 import { executeManagedWebCall } from "./tool-executor"
 import {
   checkWebContinuationLimit,
@@ -89,6 +90,17 @@ export const isWebStream = (
 export interface ManagedWebDispatch {
   send: (payload: Record<string, unknown>) => Promise<WebResponse>
   processedPayload: () => Record<string, unknown>
+  /** The body the last send put on the wire, as Intercept approved it. */
+  sentBody: () => string | undefined
+}
+
+function parsedRecord(text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text)
+    return isRecord(value) ? value : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** Retain the successful transport body, including compatibility recovery. */
@@ -97,14 +109,32 @@ function createManagedDispatch(
   managed: ReadonlyMap<string, ManagedWebTool>,
 ): ManagedWebDispatch {
   let processedPayload = options.payload
+  let sentBody: string | undefined
   return {
     async send(payload) {
       processedPayload = payload
-      return await options.send(payload, managed, (body) => {
-        processedPayload = structuredClone(body)
-      })
+      const wire: { body?: string } = {}
+      const response = await withSentBodies(
+        (body) => {
+          wire.body = body
+        },
+        async () =>
+          await options.send(payload, managed, (body) => {
+            processedPayload = structuredClone(body)
+          }),
+      )
+      sentBody = wire.body
+      // Later rounds continue from the body actually sent, so an edit the
+      // operator approved in Intercept is not undone by the next round.
+      const sent =
+        wire.body !== undefined && interceptActive() ?
+          parsedRecord(wire.body)
+        : undefined
+      if (sent) processedPayload = sent
+      return response
     },
     processedPayload: () => processedPayload,
+    sentBody: () => sentBody,
   }
 }
 
