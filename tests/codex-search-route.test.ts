@@ -42,7 +42,8 @@ const fetchMock = mock((_url: string, init?: RequestInit) => {
   }
 
   return new Response(
-    'data: {"jsonrpc":"2.0","id":"search","result":{"content":[{"type":"text","text":"{\\"type\\":\\"output_text\\",\\"text\\":{\\"value\\":\\"Current result ⟦1†source⟧\\",\\"annotations\\":[{\\"start_index\\":15,\\"end_index\\":25,\\"url_citation\\":{\\"title\\":\\"Example\\",\\"url\\":\\"https://example.com/current\\"}}]}}"}]}}\n\n',
+    'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\n\n'
+      + 'data: {"jsonrpc":"2.0","id":"search",\r\ndata: "result":{"content":[{"type":"text","text":"{\\"type\\":\\"output_text\\",\\"text\\":{\\"value\\":\\"Current result ⟦1†source⟧\\",\\"annotations\\":[{\\"start_index\\":15,\\"end_index\\":25,\\"url_citation\\":{\\"title\\":\\"Example\\",\\"url\\":\\"https://example.com/current\\"}}]}}"}]}}\r\n\r\n',
     { headers: { "content-type": "text/event-stream" } },
   )
 })
@@ -120,7 +121,12 @@ test("serves Codex Desktop standalone web search through Copilot MCP", async () 
     output: string
   }
   expect(body.encrypted_output).toBeNull()
-  expect(body.output).toContain("https://example.com/current")
+  expect(body.output).toContain(
+    "1. Example\nSite: example.com\nURL: https://example.com/current",
+  )
+  expect(body.output).toContain(
+    "Cited context (Copilot summary): Current result",
+  )
 
   expect(mcpRequests).toHaveLength(2)
   expect(mcpRequests[1]?.body).toMatchObject({

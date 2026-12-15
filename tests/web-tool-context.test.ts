@@ -321,14 +321,18 @@ test.each(["web_search", "web_search_preview"])(
       const result = prepareManagedWebTools(source, "responses", {
         nativeResponses: true,
       })
-      expect(result.payload).toEqual(source)
+      const expected = {
+        ...source,
+        include: ["web_search_call.action.sources"],
+      }
+      expect(result.payload).toEqual(expected)
       expect(result.managed.size).toBe(0)
       expect(isCallerOwnedWebSearch("web_search")).toBe(true)
       expect(
         prepareManagedWebTools(result.payload, "responses", {
           nativeResponses: true,
         }).payload,
-      ).toEqual(source)
+      ).toEqual(expected)
     })
     expect(source).toEqual(original)
   },

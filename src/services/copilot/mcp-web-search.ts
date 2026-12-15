@@ -17,6 +17,7 @@ import {
 } from "~/lib/account-routing-selection"
 import { getAccountsService } from "~/lib/accounts-service"
 import { LocalHTTPError } from "~/lib/error"
+import { parseSseEvents } from "~/lib/intercept/canonical"
 import { isInterceptControlError } from "~/lib/intercept/items"
 import {
   interceptLogicalSend,
@@ -41,6 +42,10 @@ import {
 } from "~/services/web/tool-context"
 
 import { executeHostedPageRead, type PageReadLimits } from "./hosted-web-search"
+import {
+  parseMcpSearchResult,
+  type WebSearchResult,
+} from "./mcp-search-results"
 
 // --- MCP Session State ---
 
@@ -57,23 +62,6 @@ interface JsonRpcRequest {
   jsonrpc: "2.0"
   method: string
   params?: Record<string, unknown>
-  id: string | number
-}
-
-interface McpTextContent {
-  type: "text"
-  text: string
-}
-
-interface McpToolResult {
-  content: Array<McpTextContent | Record<string, unknown>>
-  isError?: boolean
-}
-
-interface JsonRpcResponse {
-  jsonrpc: "2.0"
-  result?: McpToolResult
-  error?: { code: number; message: string; data?: unknown }
   id: string | number
 }
 
@@ -261,21 +249,16 @@ const parseResponseBody = async (response: Response): Promise<unknown> => {
   const contentType = response.headers.get("content-type") ?? ""
 
   if (contentType.includes("text/event-stream")) {
-    // Parse SSE: extract JSON-RPC messages from `data:` lines
-    const text = await response.text()
-    const lines = text.split("\n")
-
-    for (const line of lines) {
-      const trimmed = line.trim()
-      if (!trimmed.startsWith("data:")) continue
-
-      const data = trimmed.slice(5).trim()
+    // Progress notifications can precede the result; one event can span
+    // multiple data lines.
+    for (const { data } of parseSseEvents(await response.text())) {
       if (!data || data === "[DONE]") continue
-
       try {
-        return JSON.parse(data)
+        const message: unknown = JSON.parse(data)
+        if (isRecord(message) && ("result" in message || "error" in message))
+          return message
       } catch {
-        // Try next data line
+        // Ignore non-JSON keepalives.
       }
     }
 
@@ -318,7 +301,7 @@ const initializeSession = async (
   const sessionId = response.headers.get("Mcp-Session-Id")
 
   // Consume the response body to close the connection
-  await parseResponseBody(response).catch(() => {})
+  await response.arrayBuffer()
 
   if (!sessionId) {
     throw new Error("MCP initialize response missing Mcp-Session-Id header")
@@ -384,11 +367,19 @@ function isConversationOwnershipError(error: unknown): boolean {
 
 // --- Web Search Execution ---
 
-export const executeWebSearch = async (
+export async function executeWebSearch(
+  query: string,
+  signal?: AbortSignal,
+  options?: WebSearchExecutionOptions,
+): Promise<string> {
+  return (await executeWebSearchWithSources(query, signal, options)).text
+}
+
+export async function executeWebSearchWithSources(
   query: string,
   signal?: AbortSignal,
   options: WebSearchExecutionOptions = {},
-): Promise<string> => {
+): Promise<WebSearchResult> {
   if (peekStorageRuntime() && !getRequestSnapshot())
     await getAccountsService().refreshRuntime()
   return withAccountLeaseScope(signal, () =>
@@ -400,18 +391,20 @@ const executeWebSearchTurn = async (
   query: string,
   signal: AbortSignal | undefined,
   options: WebSearchExecutionOptions,
-): Promise<string> => {
+): Promise<WebSearchResult> => {
   try {
     signal?.throwIfAborted()
     const credentials = await getMcpCredentials(options)
     const urls = options.pageUrls ?? requestedWebPages(query)
-    if (urls.length > 0)
-      return await executeHostedPageRead(query, urls, {
+    if (urls.length > 0) {
+      const text = await executeHostedPageRead(query, urls, {
         account: credentials.account,
         modelId: options.modelId,
         signal,
         limits: options.limits,
       })
+      return { text }
+    }
     // Capture session ID locally so concurrent calls don't interfere
     const sessionId = await ensureSession(credentials)
 
@@ -433,10 +426,14 @@ const executeWebSearchTurn = async (
     if (!response.ok) {
       const errorText = await response.text()
       consola.error("MCP web_search failed:", errorText)
-      return `Web search failed: ${response.status}`
+      return { text: `Web search failed: ${response.status}` }
     }
 
-    return parseSearchResponse(await parseResponseBody(response))
+    const rpc = await parseResponseBody(response)
+    if (!isRecord(rpc)) throw new Error("Invalid MCP search response")
+    if (isRecord(rpc.error))
+      return { text: `Web search error: ${String(rpc.error.message)}` }
+    return parseMcpSearchResult(rpc.result)
   } catch (error: unknown) {
     if (
       isConversationOwnershipError(error)
@@ -450,7 +447,7 @@ const executeWebSearchTurn = async (
     consola.error("MCP web search error:", message)
     // Reset sessions on transport/protocol errors so the next attempt re-initializes.
     mcpSessions.clear()
-    return `Web search failed: ${message}`
+    return { text: `Web search failed: ${message}` }
   }
 }
 
@@ -497,30 +494,6 @@ async function sendSearchCall(
     }
   })
   return response
-}
-
-const parseSearchResponse = (json: unknown): string => {
-  const rpcResponse = json as JsonRpcResponse
-
-  if (rpcResponse.error) {
-    consola.warn("MCP web_search returned error:", rpcResponse.error)
-    return `Web search error: ${rpcResponse.error.message}`
-  }
-
-  if (!rpcResponse.result?.content) {
-    return "No search results found."
-  }
-
-  const textParts = rpcResponse.result.content
-    .filter((c): c is McpTextContent => c.type === "text" && "text" in c)
-    .map((c) => c.text)
-
-  if (textParts.length === 0) {
-    return "No search results found."
-  }
-
-  const text = textParts.join("\n\n")
-  return rpcResponse.result.isError ? `Web search error: ${text}` : text
 }
 
 // --- Web Search Tool Definition ---

@@ -57,7 +57,19 @@ function mcpReply(body: Item): Response {
   return Response.json({
     jsonrpc: "2.0",
     id: body.id,
-    result: { content: [{ type: "text", text: EVIDENCE }] },
+    result: {
+      content: [{ type: "text", text: EVIDENCE }],
+      structuredContent: {
+        results: [
+          {
+            url: "https://example.test/",
+            title: "Release notes",
+            snippet: "Private evidence",
+          },
+          { url: "https://updates.test/news", description: "Another source" },
+        ],
+      },
+    },
   })
 }
 
@@ -197,8 +209,18 @@ test.each([false, true])(
     expect(output[2]).toMatchObject({
       id: "ws_toolu_search",
       status: "completed",
-      action: { type: "search", query: "v2" },
+      action: {
+        type: "search",
+        query: "v2",
+        sources: [
+          { type: "url", url: "https://example.test/" },
+          { type: "url", url: "https://updates.test/news" },
+        ],
+      },
     })
+    expect(JSON.stringify(upstream[1].messages)).toContain("Private evidence")
+    expect(JSON.stringify(upstream[1].messages)).toContain("Another source")
+    expect(JSON.stringify(result)).not.toContain("Private evidence")
     expect(String(output[2].encrypted_content)).toStartWith(ENVELOPE_PREFIX)
     // Search results stay private tool history, never visible output.
     expect(JSON.stringify(result)).not.toContain("EVIDENCE")

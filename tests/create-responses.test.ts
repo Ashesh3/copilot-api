@@ -2396,6 +2396,7 @@ test("preserves native Responses state, context, future fields, and tools", asyn
     background: payload.background,
     previous_response_id: payload.previous_response_id,
     context_management: payload.context_management,
+    include: ["web_search_call.action.sources"],
     store: false,
     tools: [
       { type: "mcp", server_label: "native", future: { retained: true } },

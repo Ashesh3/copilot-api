@@ -260,11 +260,15 @@ export function managedWebSearchCall(
     },
     ...position,
   })
+  const action = managedWebSearchAction(toolUse.input)
   return {
     id: `ws_${toolUse.id}`,
     type: "web_search_call",
     status: "completed",
-    action: managedWebSearchAction(toolUse.input),
+    action:
+      action.type === "search" && result.sources ?
+        { ...action, sources: result.sources }
+      : action,
     ...(state ? { encrypted_content: state } : {}),
   }
 }
@@ -384,8 +388,11 @@ export function approvedCompletions(
           { ...call, input: sentCall.arguments }
         : call,
       result:
-        typeof sentOutput.output === "string" ?
-          { ...result, text: sentOutput.output }
+        (
+          typeof sentOutput.output === "string"
+          && sentOutput.output !== result.text
+        ) ?
+          { text: sentOutput.output, isError: result.isError }
         : result,
     }
   })

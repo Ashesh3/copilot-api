@@ -340,6 +340,12 @@ function patchManagedNode(
       Reflect.deleteProperty(action, key)
     next.action = { ...action, ...managedWebSearchAction(updates.input) }
   }
+  // A derived source list must never disclose links removed by an edit.
+  if (
+    isRecord(next.action)
+    && (updates.result.changed || next.action.type !== "search")
+  )
+    Reflect.deleteProperty(next.action, "sources")
   next.encrypted_content = state
 }
 

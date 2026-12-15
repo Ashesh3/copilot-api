@@ -178,6 +178,29 @@ describe("editable Responses hosted web records", () => {
     expect(patch(body, view, [])).toBe(body)
   })
 
+  test("editing managed evidence drops stale public source URLs", () => {
+    const body = JSON.stringify({
+      output: [
+        {
+          ...managed,
+          action: {
+            type: "search",
+            query: "old query",
+            sources: native.action.sources,
+          },
+        },
+      ],
+    })
+    const changed = patch(body, parse(body, "response"), [
+      { op: "replace", id: "out-0-result", content: "redacted" },
+    ])
+    const node = firstNode(changed, "output")
+    expect(node.action).not.toHaveProperty("sources")
+    expect(
+      readManagedWebSearchReplay(node.encrypted_content)?.toolResult.content,
+    ).toBe("redacted")
+  })
+
   test("known managed calls replay edited arguments and actual result content", async () => {
     const body = JSON.stringify({ output: [managed] })
     const view = parse(body, "response")

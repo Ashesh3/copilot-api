@@ -1,8 +1,9 @@
 import type { PageReadLimits } from "~/services/copilot/hosted-web-search"
+import type { WebSearchResult } from "~/services/copilot/mcp-search-results"
 
 import {
   buildWebSearchQuery,
-  executeWebSearch,
+  executeWebSearchWithSources,
   getWebSearchToolOptions,
   type WebSearchToolOptions,
 } from "~/services/copilot/mcp-web-search"
@@ -12,8 +13,7 @@ import type { ManagedWebTool, WebToolsContext } from "./tool-context"
 import { executeDroidWebCall } from "./droid-web-tools"
 import { isRecord } from "./tool-context"
 
-export interface ManagedToolResult {
-  text: string
+export interface ManagedToolResult extends WebSearchResult {
   isError: boolean
   /** A short outcome for clients that show gateway-run calls to the user. */
   narration?: string
@@ -75,10 +75,13 @@ export async function executeManagedWebCall(
     undefined,
     declared?.userLocation ? { userLocation: declared.userLocation } : {},
   )
-  const text = await executeWebSearch(query, signal, {
+  const result = await executeWebSearchWithSources(query, signal, {
     ...(declared ? { limits: pageReadLimits(tool.source, declared) } : {}),
   })
-  return { text, isError: /^Web search (?:failed|error):/.test(text) }
+  return {
+    ...result,
+    isError: /^Web search (?:failed|error):/.test(result.text),
+  }
 }
 
 /**

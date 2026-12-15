@@ -70,12 +70,21 @@ const fetchMock = mock(
         jsonrpc: "2.0",
         id: body.id,
         result: {
-          content: [
-            {
-              type: "text",
-              text: "Search evidence [Source](https://pages.test/)",
-            },
-          ],
+          content: [{ type: "text", text: "Short summary" }],
+          structuredContent: {
+            results: [
+              {
+                title: "Original page",
+                url: "https://pages.test/",
+                snippet: "First description",
+              },
+              {
+                title: "Second source",
+                url: "https://b.test/#anchor",
+                description: "More evidence",
+              },
+            ],
+          },
         },
       })
     }
@@ -219,6 +228,8 @@ for (const [route, targetEndpoint, withSearch] of [
   ["/v1beta/models/fixture:generateContent", "/responses", false],
   ["/v1/messages", "/v1/messages", true],
   ["/v1/responses", "/responses", true],
+  ["/v1/chat/completions", "/chat/completions", true],
+  ["/v1beta/models/fixture:generateContent", "/chat/completions", true],
 ] as const) {
   test(`default web tools execute through ${route} -> ${targetEndpoint} without client configuration`, async () => {
     endpoint = targetEndpoint
@@ -291,6 +302,15 @@ for (const [route, targetEndpoint, withSearch] of [
     expect(pageCalls).toBe(1)
     expect(upstream.length).toBe(withSearch ? 3 : 2)
     expect(searchCalls).toBe(withSearch ? 1 : 0)
+    if (withSearch) {
+      const continuation = JSON.stringify(upstream[1])
+      expect(continuation).toContain("First description")
+      expect(continuation).toContain("Second source")
+      expect(continuation).toContain("Site: b.test")
+      expect(continuation).toContain("https://b.test/#anchor")
+      expect(continuation).toContain("More evidence")
+      expect(text).not.toContain("More evidence")
+    }
     expect(JSON.stringify(upstream.at(-1))).toContain(
       "Source-only fixture text.",
     )
