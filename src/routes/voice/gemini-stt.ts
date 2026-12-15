@@ -50,8 +50,10 @@ export function geminiBody(
   bytes: Uint8Array,
   mimeType: string,
   options: { language?: string; segmentTimestamps?: boolean },
-): string {
+): string | undefined {
   const code = languageCode(options.language)
+  if (options.language !== undefined && options.language !== "auto" && !code)
+    return
   const data = Buffer.from(
     bytes.buffer,
     bytes.byteOffset,
@@ -154,9 +156,13 @@ function appendWords(
 
 function completedParts(data: unknown) {
   const candidate = (data as GeminiResponse | null)?.candidates?.[0]
-  if (candidate?.finishReason && candidate.finishReason !== "STOP") return
-  const parts = candidate?.content?.parts
-  if (Array.isArray(parts) && parts.length > 0) return parts
+  if (!candidate) return
+  const { finishReason, content } = candidate
+  if (finishReason !== undefined && finishReason !== "STOP") return
+  const parts = content?.parts
+  if (finishReason === "STOP" && parts === undefined) return []
+  if (Array.isArray(parts) && (parts.length > 0 || finishReason === "STOP"))
+    return parts
 }
 
 export function parseGeminiTranscript(
@@ -176,7 +182,7 @@ export function parseGeminiTranscript(
     const text = part.audioTranscription?.text ?? part.text
     if (typeof text !== "string") return
     const code = part.audioTranscription?.languageCode
-    if (typeof code === "string") language ??= code
+    if (typeof code === "string" && code.trim()) language ??= code.trim()
     const turn = text.trim()
     if (!turn) continue
     turns.push(turn)

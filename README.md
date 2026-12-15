@@ -143,6 +143,10 @@ parse, or cache them, and has no local-fetch fallback.**
   upstream `open_page` action and successful extraction result are required.
   Unsupported capabilities and failed retrievals return errors, not search
   snippets presented as fetched content.
+- Codex `search_query` accepts one to eight queries per request. Each distinct
+  query goes to Copilot separately, with site, recency and location terms when
+  supplied. The gateway does not send the conversation or `web.run` instructions
+  as search terms. It preserves every returned snippet under its source URL.
 - Codex `web.run` commands with exact URLs are forwarded to hosted page reading.
   Page references/line numbers from a separate browser session are not locally
   cached or resolved; provide the source URL and the information to extract.
@@ -380,7 +384,8 @@ curl http://127.0.0.1:4141/v1/audio/transcriptions \
 model ID from the active provider. A different provider's model, OpenAI-only
 GPT transcription models and diarization models return `400` rather than
 silently sending the recording elsewhere. Supported formats are `json`,
-`text`, `verbose_json`, `srt` and `vtt`. See
+`text`, `verbose_json`, `srt` and `vtt`. Gemini `verbose_json` requires PCM WAV
+and `timestamp_granularities[]=word`. See
 [transcription compatibility](docs/copilot-api-compatibility.md#audio-transcription-compatibility)
 for provider-specific options.
 

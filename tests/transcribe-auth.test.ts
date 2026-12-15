@@ -1,6 +1,7 @@
 import "./helpers/auth-misc-data-dir"
 
-import { afterAll, beforeEach, expect, mock, test } from "bun:test"
+import { afterAll, beforeEach, expect, mock, spyOn, test } from "bun:test"
+import consola from "consola"
 import { createHash } from "node:crypto"
 
 import { setConfigForTest } from "../src/lib/config"
@@ -256,6 +257,51 @@ test("Codex dictation normalizes WebM and returns only Gemini transcript text", 
   const failed = await request()
   expect(failed.status).toBe(502)
   expect(await failed.text()).not.toContain("private network details")
+})
+
+test("transcribe logs only safe diagnostics for configuration, provider and transport errors", async () => {
+  const entries: Array<Array<unknown>> = []
+  function capture(...values: Array<unknown>) {
+    entries.push(values)
+  }
+  const log = spyOn(consola, "error").mockImplementation(
+    Object.assign(capture, { raw: capture }),
+  )
+  const form = new FormData()
+  form.append("file", new Blob(["private audio"]), "clip.wav")
+  const request = () =>
+    server.request("/transcribe", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer config-secret",
+        "x-copilot-peer-ip": "127.0.0.1",
+        "x-forwarded-for": "203.0.113.50",
+      },
+      body: form,
+    })
+  try {
+    for (const status of [401, 429]) {
+      fetchMock.mockImplementationOnce(
+        () => new Response("private transcript", { status }),
+      )
+      expect((await request()).status).toBe(502)
+    }
+    fetchMock.mockImplementationOnce(() => {
+      throw new Error("private network error")
+    })
+    expect((await request()).status).toBe(502)
+    setConfigForTest({ auth: { apiKeys: ["config-secret"] } })
+    expect((await request()).status).toBe(502)
+    const message = "[transcribe] Transcription failed"
+    expect(entries).toEqual([
+      [message, { category: "upstream", status: 401 }],
+      [message, { category: "upstream", status: 429 }],
+      [message, { category: "request_or_response" }],
+      [message, { category: "configuration" }],
+    ])
+  } finally {
+    log.mockRestore()
+  }
 })
 
 test("transcribe: a valid bearer directly authorizes and persists the IP fallback", async () => {

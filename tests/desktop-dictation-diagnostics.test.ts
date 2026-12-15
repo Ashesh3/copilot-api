@@ -96,6 +96,24 @@ function assertPrivateValuesAbsent(frames: Array<string>) {
     expect(output).not.toContain(value)
 }
 
+test("completed Gemini silence closes dictation normally without a transcript or error", async () => {
+  setConfigForTest({
+    transcriptionProvider: "gemini",
+    geminiApiKey: "fixture-gemini",
+  })
+  for (const content of [undefined, {}, { parts: [] }]) {
+    upstream(() =>
+      Response.json({ candidates: [{ finishReason: "STOP", content }] }),
+    )
+    const run = await recording()
+    expect(await run.done).toBe(1000)
+    expect(run.frames.map((frame) => JSON.parse(frame) as unknown)).toEqual([
+      { type: "TranscriptEndpoint" },
+    ])
+  }
+  expect(entries).toEqual([])
+})
+
 test("dictation logs only provider failure category and HTTP status", async () => {
   upstream(() => new Response("upstream-body-private", { status: 503 }))
   const run = await recording()

@@ -22,6 +22,17 @@ function unauthorized(c: {
   )
 }
 
+function logTranscriptionFailure(error: unknown): void {
+  const diagnostic =
+    error instanceof TranscriptionError ?
+      {
+        category: error.category,
+        ...(error.status === undefined ? {} : { status: error.status }),
+      }
+    : { category: "request_or_response" }
+  consola.error("[transcribe] Transcription failed", diagnostic)
+}
+
 /**
  * Codex Desktop dictation endpoint.
  *
@@ -91,6 +102,7 @@ transcribeRoutes.post("/", async (c) => {
       || (error instanceof Error && error.name === "AbortError")
     )
       return new Response(null, { status: 499 })
+    logTranscriptionFailure(error)
     if (error instanceof TranscriptionError) {
       return c.json(
         { error: error.message },

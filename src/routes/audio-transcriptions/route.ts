@@ -214,16 +214,48 @@ async function groqResponse(
   })
 }
 
+function validateGeminiOptions({
+  formData,
+  responseFormat,
+}: PreparedTranscriptionRequest): Response | undefined {
+  const timestamps = "timestamp_granularities[]"
+  const entries: Iterable<[string, unknown]> = formData.entries()
+  for (const [field, value] of entries) {
+    if (field === "file" || field === "model" || field === "response_format")
+      continue
+    if (field === "language" && typeof value === "string") continue
+    if (field === "stream" && value === "false") continue
+    if (field === timestamps) {
+      if (responseFormat === "verbose_json" && value === "word") continue
+      return invalidRequest(
+        "Gemini supports only word timestamps with response_format=verbose_json.",
+        field,
+      )
+    }
+    return invalidRequest("Unsupported Gemini transcription option.", field)
+  }
+  // OpenAI defaults to Whisper segments, including decoder statistics that
+  // Gemini does not provide. Word-only verbose responses need no segments.
+  if (responseFormat === "verbose_json" && !formData.has(timestamps))
+    return invalidRequest(
+      "Gemini cannot return Whisper segments. Set timestamp_granularities[]=word.",
+      timestamps,
+    )
+}
+
 async function geminiResponse(
   request: PreparedTranscriptionRequest,
   target: TranscriptionTarget,
   signal: AbortSignal,
 ): Promise<Response> {
+  const invalid = validateGeminiOptions(request)
+  if (invalid) return invalid
   const { file, formData, responseFormat } = request
   const language = formData.get("language")
   const result = await transcribe(file, {
     target,
     language: typeof language === "string" ? language.trim() : undefined,
+    verbose: responseFormat === "verbose_json",
     segmentTimestamps:
       responseFormat === "json" || responseFormat === "text" ?
         undefined
@@ -238,16 +270,16 @@ async function geminiResponse(
     })
   const segments = result.segments ?? []
   if (responseFormat === "verbose_json") {
-    const granularities = formData.getAll("timestamp_granularities[]")
     return Response.json({
       task: "transcribe",
+      duration: result.duration,
       language: detected,
       text,
-      segments,
-      words:
-        granularities.includes("word") ?
-          segments.map(({ start, end, text: word }) => ({ start, end, word }))
-        : undefined,
+      words: segments.map(({ start, end, text: word }) => ({
+        start,
+        end,
+        word,
+      })),
     })
   }
   return new Response(renderSubtitles(segments, responseFormat), {

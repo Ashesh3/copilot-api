@@ -14,10 +14,12 @@ import {
 import { isAbortLikeError } from "~/services/copilot/transport-retry"
 
 import { geminiBody, geminiMimeType, parseGeminiTranscript } from "./gemini-stt"
+import { pcmWavDuration } from "./pcm-to-wav"
 
 export interface TranscriptionResult {
   text: string
   language?: string
+  duration?: number
   segments?: Array<TranscriptionSegment>
 }
 
@@ -37,6 +39,7 @@ interface TranscribeOptions {
   target?: TranscriptionTarget
   signal?: AbortSignal
   segmentTimestamps?: "optional" | "required"
+  verbose?: boolean
   language?: string
 }
 
@@ -205,16 +208,22 @@ function groqForm(
   return form
 }
 
-async function geminiRequestBody(
+async function geminiRequest(
   audio: Uint8Array | File,
   options: TranscribeOptions,
-): Promise<string> {
+) {
   const wav = audio instanceof Uint8Array
   const mimeType = wav ? "audio/wav" : geminiMimeType(audio)
   if (!mimeType)
     throw new TranscriptionError("Unsupported Gemini audio format.", "input", {
       param: "file",
     })
+  if (options.verbose && mimeType !== "audio/wav")
+    throw new TranscriptionError(
+      "Gemini verbose_json requires a PCM WAV file.",
+      "input",
+      { param: "response_format" },
+    )
   // Inline requests are limited to 100 MB, including base64 and JSON framing.
   const size = wav ? audio.byteLength : audio.size
   if (4 * Math.ceil(size / 3) + 1024 > 100_000_000)
@@ -225,10 +234,48 @@ async function geminiRequestBody(
     )
   const bytes = wav ? audio : new Uint8Array(await audio.arrayBuffer())
   options.signal?.throwIfAborted()
-  return geminiBody(bytes, mimeType, {
+  const duration = options.verbose ? pcmWavDuration(bytes) : undefined
+  if (options.verbose && duration === undefined)
+    throw new TranscriptionError(
+      "Cannot determine the PCM WAV duration required for verbose_json.",
+      "input",
+      { param: "response_format" },
+    )
+  const body = geminiBody(bytes, mimeType, {
     language: options.language,
     segmentTimestamps: Boolean(options.segmentTimestamps),
   })
+  if (!body)
+    throw new TranscriptionError("Invalid Gemini language hint.", "input", {
+      param: "language",
+    })
+  return { body, duration }
+}
+
+function geminiResult(
+  data: unknown,
+  options: TranscribeOptions,
+  duration: number | undefined,
+) {
+  const result = parseGeminiTranscript(data, Boolean(options.segmentTimestamps))
+  if (!result) return
+  if (options.segmentTimestamps === "required" && !result.segments)
+    throw new TranscriptionError(
+      "The transcription provider returned no usable timestamps.",
+      "upstream",
+      { status: 502, param: "response_format" },
+    )
+  if (duration !== undefined) {
+    result.duration = duration
+    if (options.language !== "auto") result.language ??= options.language
+    if (!result.language)
+      throw new TranscriptionError(
+        "Gemini returned no language for verbose_json. Supply a language hint.",
+        "upstream",
+        { status: 502, param: "response_format" },
+      )
+  }
+  return result
 }
 
 export async function transcribe(
@@ -238,10 +285,11 @@ export async function transcribe(
   const target = options.target ?? transcriptionTarget()
   const { signal, segmentTimestamps } = options
   signal?.throwIfAborted()
-  const body =
+  const gemini =
     target.provider === "Gemini" ?
-      await geminiRequestBody(audio, options)
-    : groqForm(audio, target.model, options)
+      await geminiRequest(audio, options)
+    : undefined
+  const body = gemini?.body ?? groqForm(audio, target.model, options)
   return postTranscription(target, { body, signal }, async (response) => {
     if (!response.ok) {
       await response.body?.cancel()
@@ -255,14 +303,8 @@ export async function transcribe(
       text?: string
       segments?: unknown
     } | null
-    if (target.provider === "Gemini") {
-      const result = parseGeminiTranscript(data, Boolean(segmentTimestamps))
-      if (result && segmentTimestamps === "required" && !result.segments)
-        throw new TranscriptionError(
-          "The transcription provider returned no usable timestamps.",
-          "upstream",
-          { status: 502, param: "response_format" },
-        )
+    if (gemini) {
+      const result = geminiResult(data, options, gemini.duration)
       if (result) return result
     } else if (typeof data?.text === "string") {
       return {

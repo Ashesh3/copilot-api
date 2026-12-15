@@ -9,6 +9,7 @@ import {
   resetRoutingTelemetryForTest,
 } from "../src/lib/routing-telemetry"
 import { state } from "../src/lib/state"
+import { pcmToWav } from "../src/routes/voice/pcm-to-wav"
 import { type VoiceSession, voiceWebSocket } from "../src/routes/voice/route"
 import { server } from "../src/server"
 import {
@@ -276,31 +277,123 @@ for (const [format, expected] of [
   })
 }
 
-test("Gemini verbose_json reports detected language and requested word times in seconds", async () => {
-  selectGemini()
-  fetchMock.mockImplementationOnce(() => geminiReply(timedPart))
+function verboseForm() {
   const form = createTranscriptionForm()
+  const wav = pcmToWav(new Uint8Array(48_000))
+  form.set("file", new Blob([wav], { type: "audio/wav" }), "recording.wav")
   form.set("response_format", "verbose_json")
   form.append("timestamp_granularities[]", "word")
+  return form
+}
+
+test("Gemini verbose words preserve provider timing and full WAV duration without fake Whisper segments", async () => {
+  selectGemini()
+  fetchMock.mockImplementationOnce(() =>
+    geminiReply({
+      audioTranscription: {
+        languageCode: "en-US",
+        text: "Hello!",
+        words: [{ word: "hello", startOffset: "0.1s", endOffset: "1.25s" }],
+      },
+    }),
+  )
+  const form = verboseForm()
+  form.set("language", "en")
   const response = await requestTranscription(form)
-  expect(await response.json()).toMatchObject({
-    text: "Hello world",
+  expect(response.status).toBe(200)
+  expect(await response.json()).toEqual({
+    task: "transcribe",
+    duration: 1.5,
+    text: "Hello!",
     language: "en-US",
-    segments: [
-      { start: 0, end: 1.25, text: "Hello" },
-      { start: 61.5, end: 62.75, text: "world" },
-    ],
-    words: [
-      { start: 0, end: 1.25, word: "Hello" },
-      { start: 61.5, end: 62.75, word: "world" },
-    ],
+    words: [{ start: 0.1, end: 1.25, word: "Hello!" }],
   })
+  expect(geminiRequest()).toMatchObject({
+    generationConfig: {
+      audioTranscriptionConfig: {
+        languageCodes: ["en-US"],
+        wordTimestamp: true,
+      },
+    },
+  })
+})
+
+test("Gemini verbose silence needs a real language, not an auto placeholder", async () => {
+  selectGemini()
+  const form = verboseForm()
+  form.set("language", "fr")
+  fetchMock.mockImplementationOnce(() => geminiReply())
+  expect(await (await requestTranscription(form)).json()).toEqual({
+    task: "transcribe",
+    duration: 1.5,
+    text: "",
+    language: "fr",
+    words: [],
+  })
+  form.set("language", "auto")
+  fetchMock.mockImplementationOnce(() => geminiReply())
+  const failed = await requestTranscription(form)
+  expect(failed.status).toBe(502)
+  expect(await failed.json()).toMatchObject({
+    error: { code: "invalid_upstream_response", param: "response_format" },
+  })
+})
+
+test("Gemini rejects unknown duration and default or explicit Whisper segments before upload", async () => {
+  selectGemini()
+  const form = verboseForm()
+  const truncated = pcmToWav(new Uint8Array(16))
+  new DataView(truncated.buffer).setUint32(40, 32, true)
+  for (const name of ["clip.webm", "bad.wav"]) {
+    form.set("file", new Blob([truncated]), name)
+    const response = await requestTranscription(form)
+    expect(response.status).toBe(400)
+    expect(await response.json()).toMatchObject({
+      error: { param: "response_format" },
+    })
+  }
+  const segments = verboseForm()
+  const param = "timestamp_granularities[]"
+  for (const values of [[], ["segment"], ["word", "segment"]]) {
+    segments.delete(param)
+    for (const value of values) segments.append(param, value)
+    const response = await requestTranscription(segments)
+    expect(response.status).toBe(400)
+    expect(await response.json()).toMatchObject({ error: { param } })
+  }
+  expect(fetchMock).not.toHaveBeenCalled()
+})
+
+test("Gemini rejects unsupported or incompatible transcription options before upload", async () => {
+  selectGemini()
+  for (const [param, value] of [
+    ["prompt", "Vocabulary"],
+    ["temperature", "0"],
+    ["stream", "true"],
+    ["include[]", "logprobs"],
+    ["chunking_strategy", "auto"],
+    ["timestamp_granularities[]", "word"],
+    ["language", "not a language"],
+  ]) {
+    const form = createTranscriptionForm()
+    form.set(param, value)
+    const response = await requestTranscription(form)
+    expect(response.status).toBe(400)
+    expect(await response.json()).toMatchObject({
+      error: { param, type: "invalid_request_error" },
+    })
+  }
+  expect(fetchMock).not.toHaveBeenCalled()
 })
 
 test("Gemini silence renders an empty document, but incomplete timings fail the whole subtitle", async () => {
   selectGemini()
   const form = createTranscriptionForm()
   form.set("response_format", "vtt")
+  fetchMock.mockImplementationOnce(() =>
+    Response.json({ candidates: [{ finishReason: "STOP" }] }),
+  )
+  expect(await (await requestTranscription(form)).text()).toBe("WEBVTT\n\n")
   fetchMock.mockImplementationOnce(() => geminiReply({ text: "" }))
   expect(await (await requestTranscription(form)).text()).toBe("WEBVTT\n\n")
   fetchMock.mockImplementationOnce(() =>
@@ -353,11 +446,16 @@ test("Gemini rejects unsupported audio before upload and conceals provider failu
   const response = await requestTranscription(createTranscriptionForm())
   expect(response.status).toBe(429)
   expect(await response.text()).not.toContain("gemini-secret")
-  fetchMock.mockImplementationOnce(() =>
-    Response.json({ candidates: [{ finishReason: "SAFETY" }] }),
-  )
-  const blocked = await requestTranscription(createTranscriptionForm())
-  expect(blocked.status).toBe(502)
+  for (const candidates of [
+    [],
+    [{ content: { parts: [] } }],
+    [{ finishReason: "SAFETY" }],
+    [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: "partial" }] } }],
+  ]) {
+    fetchMock.mockImplementationOnce(() => Response.json({ candidates }))
+    const blocked = await requestTranscription(createTranscriptionForm())
+    expect(blocked.status).toBe(502)
+  }
 })
 
 test("maps OpenAI whisper-1 requests to the configured Groq model", async () => {

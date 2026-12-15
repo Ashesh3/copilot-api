@@ -63,16 +63,20 @@ change the inference contracts described here.
 
 `POST /v1/audio/transcriptions` accepts the OpenAI multipart request shape and
 uses the gateway's normal inference authentication. The required `file` and
-`model` fields are validated locally. `whisper-1` uses the model in
-**Settings → Speech transcription**. Exact model IDs work only for the
-selected provider; unsupported IDs receive an OpenAI-shaped `400`.
+`model` fields are validated locally. The OpenAI Whisper alias uses the model
+in **Settings → Speech transcription**. The README lists the current model
+IDs. Exact IDs work only for the selected provider; unsupported IDs receive
+an OpenAI-shaped `400`.
 
-- Groq accepts `whisper-large-v3-turbo` and `whisper-large-v3`. Other multipart
-  fields are passed through. JSON, text and verbose JSON come from Groq;
-  SRT and VTT use Groq segment timestamps.
-- Google Gemini accepts `gemini-transcribe-1`. The gateway sends the recording
+- Groq receives other multipart fields unchanged. JSON, text and verbose JSON
+  come from Groq; SRT and VTT use Groq segment timestamps.
+- With Google Gemini, the gateway sends the recording
   inline to `generateContent` and converts the transcript to the requested
-  format, using Gemini word timing for subtitles.
+  format, using Gemini word timing for subtitles. For `verbose_json` use a
+  PCM WAV file with `timestamp_granularities[]=word`. The gateway measures
+  duration from PCM frames and returns timed words, not Whisper decoder
+  statistics. Gemini rejects unsupported parameters such as `prompt`,
+  `temperature` and `stream=true` with a `400` naming the field.
 
 Routing telemetry identifies the selected provider and model, not the audio.
 
