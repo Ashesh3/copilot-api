@@ -192,6 +192,7 @@ beforeEach(async () => {
     const body = JSON.parse(init.body) as Record<string, unknown>
     requests.push(body)
     expect(body.tools).toEqual([...tools, { type: "web_search" }])
+    expect(body.include).toContain("web_search_call.action.sources")
     expect(JSON.stringify(body)).not.toContain("_copilot_web_search")
     expect(JSON.stringify(body)).not.toContain("web_result_")
     return Promise.resolve(

@@ -1747,7 +1747,10 @@ describe("responses websocket message handling", () => {
       type: "response.completed",
       response: { id: "resp_include_parent" },
     })
-    expect(lastRequestBody?.include).toEqual(["reasoning.encrypted_content"])
+    expect(lastRequestBody?.include).toEqual([
+      "reasoning.encrypted_content",
+      "web_search_call.action.sources",
+    ])
     expect(lastRequestBody?.stream_options).toEqual(streamOptions)
 
     await seedProtocolDatabase().then(() =>
@@ -1771,7 +1774,10 @@ describe("responses websocket message handling", () => {
       type: "response.completed",
       response: { id: "resp_include_child" },
     })
-    expect(lastRequestBody?.include).toEqual(["reasoning.encrypted_content"])
+    expect(lastRequestBody?.include).toEqual([
+      "reasoning.encrypted_content",
+      "web_search_call.action.sources",
+    ])
     expect(lastRequestBody?.stream_options).toEqual(streamOptions)
     expect(lastRequestBody?.input).toEqual([
       firstPrompt,

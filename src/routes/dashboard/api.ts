@@ -17,6 +17,7 @@ import {
 import {
   createNebiusQwen3EmbeddingProvider,
   getGroqApiKey,
+  getTranscriptionConfig,
   listCustomProvidersForDashboard,
   listCustomProviderPageForDashboard,
   removeCustomProvider,
@@ -981,6 +982,7 @@ export async function handleGetSettings(c: Context) {
 
   const adminAuthStatus = await getAdminAuthStatus()
   const permissionReview = getPermissionReviewSettings()
+  const transcription = getTranscriptionConfig()
 
   return c.json({
     version: packageJson.version,
@@ -990,6 +992,9 @@ export async function handleGetSettings(c: Context) {
     multiToken: tokenPool.getAllAccounts().length > 1,
     sentryEnabled: Boolean(process.env.SENTRY_DSN),
     groqEnabled: Boolean(getGroqApiKey()),
+    transcriptionProvider: transcription.provider,
+    transcriptionModel: transcription.model,
+    transcriptionEnabled: Boolean(transcription.apiKey),
     dataDir: "Local SQLite",
     storage: {
       kind: getStorageRuntime().config.kind,

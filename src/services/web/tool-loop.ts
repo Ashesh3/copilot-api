@@ -36,7 +36,10 @@ import {
 } from "./tool-output"
 import { streamManagedWebRequest } from "./tool-stream"
 import { ManagedWebUsage } from "./tool-usage"
-import { refuseUnreplayableResults } from "./web-search-replay"
+import {
+  approvedMessagesRounds,
+  refuseUnreplayableResults,
+} from "./web-search-replay"
 
 export interface WebEvent {
   event?: string
@@ -93,6 +96,8 @@ export interface ManagedWebDispatch {
   processedPayload: () => Record<string, unknown>
   /** The body the last send put on the wire, as Intercept approved it. */
   sentBody: () => string | undefined
+  /** Whether any approved edit was carried into this history. */
+  readonly hasEdits: boolean
 }
 
 function parsedRecord(text: string): Record<string, unknown> | undefined {
@@ -111,8 +116,12 @@ function createManagedDispatch(
 ): ManagedWebDispatch {
   const { managed } = prepared
   let processedPayload = options.payload
+  let hasEdits = false
   let sentBody: string | undefined
   return {
+    get hasEdits() {
+      return hasEdits
+    },
     async send(payload) {
       processedPayload = payload
       const wire: { body?: string; edited?: boolean } = {}
@@ -136,7 +145,10 @@ function createManagedDispatch(
         wire.edited && wire.body !== undefined ?
           parsedRecord(wire.body)
         : undefined
-      if (sent) processedPayload = sent
+      if (sent) {
+        processedPayload = sent
+        hasEdits = true
+      }
       return response
     },
     processedPayload: () => processedPayload,
@@ -199,14 +211,6 @@ function chargeableUsage(
     : response.usage
 }
 
-/** A copy of the final round carrying the usage its client reads. */
-function withUsage(
-  response: Record<string, unknown>,
-  usage: Record<string, unknown> | undefined,
-): Record<string, unknown> {
-  return usage ? { ...response, usage } : { ...response }
-}
-
 export async function runManagedWebRequest(
   options: ManagedWebRequest,
 ): Promise<WebResponse> {
@@ -225,31 +229,51 @@ export async function runManagedWebRequest(
     options.protocol,
     captureRequestUsageObserver(),
   )
-  let response = await dispatch.send(prepared.payload)
+  const response = await dispatch.send(prepared.payload)
   if (isWebStream(response))
     return streamManagedWebRequest(options, prepared, {
       first: response,
       observedUsage,
       dispatch,
     })
+  const buffered = { first: response, dispatch, observedUsage }
   if (usesDroidCarriers(prepared))
-    return await completeDroidBufferedRequest(options, prepared, {
-      first: response,
-      dispatch,
-      observedUsage,
-    })
+    return await completeDroidBufferedRequest(options, prepared, buffered)
   if (prepared.replayable)
-    return await completeReplayedBufferedRequest(options, prepared, {
-      first: response,
-      dispatch,
-      observedUsage,
-    })
+    return await completeReplayedBufferedRequest(options, prepared, buffered)
+  return await completePrivateBufferedRequest(options, prepared, buffered)
+}
+
+async function completePrivateBufferedRequest(
+  options: ManagedWebRequest,
+  prepared: PreparedManagedWebTools,
+  state: {
+    first: Record<string, unknown>
+    dispatch: ManagedWebDispatch
+    observedUsage: ManagedWebUsage
+  },
+): Promise<WebResponse> {
+  const { dispatch, observedUsage } = state
+  let response = state.first
   let usage: Record<string, unknown> | undefined
-  // Codex sizes its context by the reported input; accounting keeps totals.
-  const reported = (round: number, last: unknown) =>
-    round > 0 && servesResponsesClient(prepared) ?
-      lastRoundContextUsage(last, usage, options.protocol)
-    : usage
+  // A later Messages continuation can edit even an earlier round's results.
+  const rounds: Array<ManagedWebRound> | undefined =
+    options.protocol === "messages" && options.onRound ? [] : undefined
+  const finish = (final: Record<string, unknown>, round: number) => {
+    if (rounds?.length && options.onRound) {
+      const approved =
+        dispatch.hasEdits ?
+          approvedMessagesRounds(rounds, dispatch.processedPayload().messages)
+        : rounds
+      for (const entry of approved) options.onRound(entry)
+    }
+    // Codex sizes its context by the reported input; accounting keeps totals.
+    const reported =
+      round > 0 && servesResponsesClient(prepared) ?
+        lastRoundContextUsage(final.usage, usage, options.protocol)
+      : usage
+    return reported ? { ...final, usage: reported } : { ...final }
+  }
   for (let round = 0; round < MAX_MANAGED_WEB_ROUNDS; round++) {
     const intercepted = responseCalls(response, options.protocol).some(
       (call) => !call.clientOwned && prepared.managed.has(call.name),
@@ -273,18 +297,18 @@ export async function runManagedWebRequest(
     if (round > 0)
       assertPrivateContinuation(response, prepared, options.protocol)
     if (isUnsuccessfulWebResponse(response, options.protocol))
-      return withUsage(
+      return finish(
         withoutUnexecutedManagedCalls(response, prepared.managed, {
           protocol: options.protocol,
           callerNames: prepared.context?.callerNames,
         }),
-        reported(round, response.usage),
+        round,
       )
     const completed = await completeWebCalls(options, prepared, response)
-    if (completed.length === 0)
-      return withUsage(response, reported(round, response.usage))
+    if (completed.length === 0) return finish(response, round)
     checkWebContinuationLimit(round)
-    options.onRound?.({ response, completed })
+    if (rounds) rounds.push({ response, completed })
+    else options.onRound?.({ response, completed })
     const payload = continuationPayload(dispatch.processedPayload(), response, {
       completed,
       protocol: options.protocol,

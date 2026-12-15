@@ -72,7 +72,7 @@ bun src/main.ts start --host 127.0.0.1
 Open `/dashboard`. Supply the one-use code, a new long random gateway key, and
 an administrator password. Codes expire after 15 minutes and are issued only
 for an unconfigured database. Setup needs no GitHub account. Add GitHub.com or
-GitHub Enterprise Cloud accounts, providers, and the optional Groq credential
+GitHub Enterprise Cloud accounts, providers, and optional transcription keys
 through the dashboard. The `config` CLI also manages accounts, replacements,
 and providers in SQLite.
 
@@ -86,7 +86,7 @@ Gateway keys are recoverable values in `capi_gateway_secrets`, alongside indexed
 digests in gateway metadata. OAuth and inference credentials remain digest-only;
 administrator passwords use Argon2id. Routine secret listings omit raw values.
 Administrators can add, reveal, copy, and permanently delete gateway keys except
-the last active key. Provider and Groq reveal endpoints require an administrator
+the last active key. Provider and transcription key reveals require an administrator
 session, CSRF and Origin checks, and return no-store responses.
 
 ### Gateway-key schema upgrade
@@ -277,8 +277,9 @@ removed.
 To include selected legacy environment credentials, add `--from-env` to both
 preview and apply with the same environment. It reads `GITHUB_TOKENS` (or
 `GH_TOKEN`), `COPILOT_API_KEY_AUTH`, `COPILOT_INFERENCE_CREDENTIAL_SHA256S`,
-`COPILOT_ADMIN_PASSWORD_HASH`, `GROQ_API_KEY`, and credential names referenced by
-imported providers' `apiKeyEnv`. It does not import the entire process environment.
+`COPILOT_ADMIN_PASSWORD_HASH`, and credential names referenced by imported
+providers' `apiKeyEnv`. It does not use environment variables to configure
+speech transcription. Save those keys in **Settings → Speech transcription**.
 Referenced provider credentials must be present. After import, validate login,
 accounts, providers, readiness, and history before retiring the old deployment.
 

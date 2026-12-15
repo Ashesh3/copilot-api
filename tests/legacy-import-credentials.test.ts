@@ -48,6 +48,47 @@ test("environment administrator marker requires its actual hash and invalidates 
     expect(JSON.stringify(preview)).not.toContain(passwordHash)
   })
 })
+test("legacy import preserves the saved Groq key without reading a transcription key from the environment", async () => {
+  await withTransferStorage(async (target, directory) => {
+    await fs.writeFile(
+      path.join(directory, "config.json"),
+      JSON.stringify({
+        groqApiKey: "fixture-saved-groq",
+        groqModel: "whisper-large-v3",
+      }),
+    )
+    const input = {
+      directory,
+      includeEnvironment: true,
+      environment: {
+        GROQ_API_KEY: "ignored-groq",
+        GEMINI_API_KEY: "ignored-gemini",
+      },
+    }
+    const preview = await previewLegacyImport(input, target)
+    expect(JSON.stringify(preview)).not.toContain("fixture-saved-groq")
+    await applyLegacyImport({ ...input, environment: {} }, preview, target)
+    const secrets = await target.read((session) =>
+      session.query({
+        sql: "SELECT service,secret_value FROM capi_service_secrets",
+        args: [],
+      }),
+    )
+    expect(secrets).toEqual([
+      { service: "groq", secret_value: "fixture-saved-groq" },
+    ])
+    const app = await target.read((session) =>
+      session.query({
+        sql: "SELECT value_json FROM capi_settings WHERE namespace='app'",
+        args: [],
+      }),
+    )
+    expect(JSON.parse(String(app[0].value_json))).toEqual({
+      groqModel: "whisper-large-v3",
+    })
+  })
+})
+
 test("legacy OAuth preserves digests, principals and reusable refresh families", async () => {
   await withTransferStorage(async (target, directory) => {
     const access = "fixture-access",

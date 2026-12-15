@@ -1,28 +1,20 @@
 import { Hono, type HonoRequest } from "hono"
 
-import { getConfig } from "~/lib/config"
-import { getGroqApiKey } from "~/lib/custom-providers"
+import type {
+  TranscriptionSegment,
+  TranscriptionTarget,
+} from "~/routes/voice/transcription"
+
 import { createProxyResponseHeaders } from "~/lib/proxy-http"
 import { setRequestContext } from "~/lib/request-logger"
 import {
-  getRoutingTelemetryRequestState,
-  updateRoutingTelemetryRequestState,
-} from "~/lib/request-session"
-import {
-  recordUpstreamCall,
-  type UpstreamOutcome,
-} from "~/lib/routing-telemetry"
-import { isAbortLikeError } from "~/services/copilot/transport-retry"
+  postTranscription,
+  transcribe,
+  TranscriptionError,
+  transcriptionTarget,
+} from "~/routes/voice/transcription"
 
-const GROQ_TRANSCRIPTIONS_URL =
-  "https://api.groq.com/openai/v1/audio/transcriptions"
-const DEFAULT_GROQ_TRANSCRIPTION_MODEL = "whisper-large-v3-turbo"
-const GROQ_TRANSCRIPTION_MODELS = new Set([
-  "whisper-large-v3",
-  "whisper-large-v3-turbo",
-])
-const PASSTHROUGH_RESPONSE_FORMATS = new Set(["json", "text", "verbose_json"])
-const SUBTITLE_RESPONSE_FORMATS = new Set(["srt", "vtt"])
+type ResponseFormat = "json" | "text" | "verbose_json" | "srt" | "vtt"
 
 export const audioTranscriptionRoutes = new Hono()
 
@@ -40,73 +32,35 @@ function invalidRequest(message: string, param: string): Response {
   )
 }
 
-function serverError(message: string, param: string | null): Response {
+function transcriptionFailure(error: TranscriptionError): Response {
+  const { category, message, param, status } = error
+  if (category === "input") return invalidRequest(message, param ?? "body")
+  let code = "upstream_error"
+  if (category === "configuration") code = "configuration_error"
+  else if (param === "response_format") code = "invalid_upstream_response"
   return Response.json(
-    {
-      error: {
-        code: "configuration_error",
-        message,
-        param,
-        type: "server_error",
-      },
-    },
-    { status: 500 },
+    { error: { code, message, param: param ?? null, type: "server_error" } },
+    { status: status ?? 500 },
   )
 }
 
-function resolveGroqModel(
-  requestedModel: string,
-  configuredModel: string | undefined,
-): string | null {
-  const fallbackModel =
-    configuredModel?.trim() || DEFAULT_GROQ_TRANSCRIPTION_MODEL
-  if (requestedModel === "whisper-1") {
-    return GROQ_TRANSCRIPTION_MODELS.has(fallbackModel) ? fallbackModel : null
-  }
-  return GROQ_TRANSCRIPTION_MODELS.has(requestedModel) ? requestedModel : null
-}
-
-function resolveResponseFormat(value: Blob | string | null): string | null {
+function resolveResponseFormat(
+  value: Blob | string | null,
+): ResponseFormat | null {
   if (value === null) return "json"
-  if (typeof value !== "string" || value.trim().length === 0) return null
-  const responseFormat = value.trim()
-  return (
-      PASSTHROUGH_RESPONSE_FORMATS.has(responseFormat)
-        || SUBTITLE_RESPONSE_FORMATS.has(responseFormat)
-    ) ?
-      responseFormat
-    : null
-}
-
-function groqOutcome(response: Response): UpstreamOutcome {
-  if (response.status >= 500) return "server_error"
-  if (response.status >= 400) return "client_error"
-  return "success"
-}
-
-function recordGroqCall(model: string, outcome: UpstreamOutcome): void {
-  const requestState = getRoutingTelemetryRequestState()
-  updateRoutingTelemetryRequestState({
-    destination: "Groq",
-    model,
-    provider: "Groq",
-  })
-  recordUpstreamCall({
-    model,
-    outcome,
-    provider: "Groq",
-    reason: "initial",
-    route:
-      requestState ?
-        `${requestState.sourceProtocol} -> Groq`
-      : "/v1/audio/transcriptions -> Groq",
-  })
-}
-
-interface TranscriptionSegment {
-  end: number
-  start: number
-  text: string
+  const format = typeof value === "string" ? value.trim() : ""
+  switch (format) {
+    case "json":
+    case "text":
+    case "verbose_json":
+    case "srt":
+    case "vtt": {
+      return format
+    }
+    default: {
+      return null
+    }
+  }
 }
 
 function parseSegments(value: unknown): Array<TranscriptionSegment> | null {
@@ -168,9 +122,9 @@ async function subtitleResponse(
   response: Response,
   responseFormat: "srt" | "vtt",
 ): Promise<Response> {
-  let data: { segments?: unknown }
+  let data: { segments?: unknown } | null
   try {
-    data = (await response.json()) as { segments?: unknown }
+    data = (await response.json()) as { segments?: unknown } | null
   } catch {
     return Response.json(
       {
@@ -185,7 +139,7 @@ async function subtitleResponse(
       { status: 502 },
     )
   }
-  const segments = parseSegments(data.segments)
+  const segments = parseSegments(data?.segments)
   if (!segments) {
     return Response.json(
       {
@@ -211,14 +165,13 @@ async function subtitleResponse(
 
 interface PreparedTranscriptionRequest {
   formData: FormData
+  file: File
   requestedModel: string
-  responseFormat: string
-  upstreamModel: string
+  responseFormat: ResponseFormat
 }
 
 async function prepareTranscriptionRequest(
   request: HonoRequest,
-  configuredModel: string | undefined,
 ): Promise<PreparedTranscriptionRequest | Response> {
   let formData: FormData
   try {
@@ -230,29 +183,13 @@ async function prepareTranscriptionRequest(
     )
   }
 
-  if (!(formData.get("file") instanceof Blob)) {
+  const file = formData.get("file")
+  if (!(file instanceof Blob))
     return invalidRequest("Missing required parameter: 'file'.", "file")
-  }
 
   const modelValue = formData.get("model")
-  if (typeof modelValue !== "string" || modelValue.trim().length === 0) {
+  if (typeof modelValue !== "string" || modelValue.trim().length === 0)
     return invalidRequest("Missing required parameter: 'model'.", "model")
-  }
-  const requestedModel = modelValue.trim()
-  const upstreamModel = resolveGroqModel(requestedModel, configuredModel)
-  if (!upstreamModel) {
-    if (requestedModel === "whisper-1" && configuredModel?.trim()) {
-      return serverError(
-        "The configured groqModel is not supported.",
-        "groqModel",
-      )
-    }
-    return invalidRequest(
-      `The model '${modelValue}' is not supported by this transcription endpoint.`,
-      "model",
-    )
-  }
-  formData.set("model", upstreamModel)
 
   const responseFormat = resolveResponseFormat(formData.get("response_format"))
   if (!responseFormat) {
@@ -261,44 +198,15 @@ async function prepareTranscriptionRequest(
       "response_format",
     )
   }
-  if (SUBTITLE_RESPONSE_FORMATS.has(responseFormat)) {
-    formData.set("response_format", "verbose_json")
-  }
-
-  return { formData, requestedModel, responseFormat, upstreamModel }
+  return { formData, file, requestedModel: modelValue.trim(), responseFormat }
 }
 
-async function fetchGroqTranscription(options: {
-  apiKey: string
-  formData: FormData
-  model: string
-  responseFormat: string
-  signal: AbortSignal
-}): Promise<Response> {
-  const { apiKey, formData, model, responseFormat, signal } = options
-  let response: Response
-  try {
-    response = await fetch(GROQ_TRANSCRIPTIONS_URL, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${apiKey}` },
-      body: formData,
-      signal,
-    })
-  } catch (error) {
-    recordGroqCall(
-      model,
-      isAbortLikeError(error) ? "aborted" : "transport_error",
-    )
-    throw error
-  }
-
-  if (response.ok && (responseFormat === "srt" || responseFormat === "vtt")) {
-    const convertedResponse = await subtitleResponse(response, responseFormat)
-    recordGroqCall(model, groqOutcome(convertedResponse))
-    return convertedResponse
-  }
-
-  recordGroqCall(model, groqOutcome(response))
+async function groqResponse(
+  response: Response,
+  format: ResponseFormat,
+): Promise<Response> {
+  if (response.ok && (format === "srt" || format === "vtt"))
+    return subtitleResponse(response, format)
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -306,25 +214,106 @@ async function fetchGroqTranscription(options: {
   })
 }
 
+function validateGeminiOptions({
+  formData,
+  responseFormat,
+}: PreparedTranscriptionRequest): Response | undefined {
+  const timestamps = "timestamp_granularities[]"
+  const entries: Iterable<[string, unknown]> = formData.entries()
+  for (const [field, value] of entries) {
+    if (field === "file" || field === "model" || field === "response_format")
+      continue
+    if (field === "language" && typeof value === "string") continue
+    if (field === "stream" && value === "false") continue
+    if (field === timestamps) {
+      if (responseFormat === "verbose_json" && value === "word") continue
+      return invalidRequest(
+        "Gemini supports only word timestamps with response_format=verbose_json.",
+        field,
+      )
+    }
+    return invalidRequest("Unsupported Gemini transcription option.", field)
+  }
+  // OpenAI defaults to Whisper segments, including decoder statistics that
+  // Gemini does not provide. Word-only verbose responses need no segments.
+  if (responseFormat === "verbose_json" && !formData.has(timestamps))
+    return invalidRequest(
+      "Gemini cannot return Whisper segments. Set timestamp_granularities[]=word.",
+      timestamps,
+    )
+}
+
+async function geminiResponse(
+  request: PreparedTranscriptionRequest,
+  target: TranscriptionTarget,
+  signal: AbortSignal,
+): Promise<Response> {
+  const invalid = validateGeminiOptions(request)
+  if (invalid) return invalid
+  const { file, formData, responseFormat } = request
+  const language = formData.get("language")
+  const result = await transcribe(file, {
+    target,
+    language: typeof language === "string" ? language.trim() : undefined,
+    verbose: responseFormat === "verbose_json",
+    segmentTimestamps:
+      responseFormat === "json" || responseFormat === "text" ?
+        undefined
+      : "required",
+    signal,
+  })
+  const { text, language: detected } = result
+  if (responseFormat === "json") return Response.json({ text })
+  if (responseFormat === "text")
+    return new Response(text, {
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    })
+  const segments = result.segments ?? []
+  if (responseFormat === "verbose_json") {
+    return Response.json({
+      task: "transcribe",
+      duration: result.duration,
+      language: detected,
+      text,
+      words: segments.map(({ start, end, text: word }) => ({
+        start,
+        end,
+        word,
+      })),
+    })
+  }
+  return new Response(renderSubtitles(segments, responseFormat), {
+    headers: { "content-type": "text/plain; charset=utf-8" },
+  })
+}
+
 audioTranscriptionRoutes.post("/", async (c) => {
-  const config = getConfig()
-  const apiKey = getGroqApiKey()
-  if (!apiKey) return serverError("Groq API key is not configured", null)
-
-  const prepared = await prepareTranscriptionRequest(c.req, config.groqModel)
+  const prepared = await prepareTranscriptionRequest(c.req)
   if (prepared instanceof Response) return prepared
+  const { formData, requestedModel, responseFormat } = prepared
+  const { signal } = c.req.raw
+  try {
+    const target = transcriptionTarget(requestedModel)
+    const { model, provider } = target
+    setRequestContext(c, { model, provider, requestedModel })
+    if (provider === "Gemini")
+      return await geminiResponse(prepared, target, signal)
 
-  setRequestContext(c, {
-    model: prepared.upstreamModel,
-    provider: "Groq",
-    requestedModel: prepared.requestedModel,
-  })
-
-  return await fetchGroqTranscription({
-    apiKey,
-    formData: prepared.formData,
-    model: prepared.upstreamModel,
-    responseFormat: prepared.responseFormat,
-    signal: c.req.raw.signal,
-  })
+    formData.set("model", model)
+    if (responseFormat === "srt" || responseFormat === "vtt")
+      formData.set("response_format", "verbose_json")
+    return await postTranscription(
+      target,
+      { body: formData, signal },
+      (response) => groqResponse(response, responseFormat),
+    )
+  } catch (error) {
+    if (
+      signal.aborted
+      || (error instanceof Error && error.name === "AbortError")
+    )
+      return new Response(null, { status: 499 })
+    if (error instanceof TranscriptionError) return transcriptionFailure(error)
+    throw error
+  }
 })

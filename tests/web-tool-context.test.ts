@@ -321,16 +321,48 @@ test.each(["web_search", "web_search_preview"])(
       const result = prepareManagedWebTools(source, "responses", {
         nativeResponses: true,
       })
-      expect(result.payload).toEqual(source)
+      const expected = {
+        ...source,
+        include: ["web_search_call.action.sources"],
+      }
+      expect(result.payload).toEqual(expected)
       expect(result.managed.size).toBe(0)
       expect(isCallerOwnedWebSearch("web_search")).toBe(true)
       expect(
         prepareManagedWebTools(result.payload, "responses", {
           nativeResponses: true,
         }).payload,
-      ).toEqual(source)
+      ).toEqual(expected)
     })
     expect(source).toEqual(original)
+  },
+)
+
+test.each(["additional_tools", "tool_search_output", "top-level"])(
+  "native %s hosted search requests sources even beside a required client tool",
+  (type) => {
+    const caller = { type: "function", name: "weather", parameters: {} }
+    const hosted = { type: "web_search_preview" }
+    const source = {
+      tools: type === "top-level" ? [caller, hosted] : [caller],
+      input: type === "top-level" ? [] : [{ type, tools: [hosted] }],
+      tool_choice: "required",
+      include: ["reasoning.encrypted_content"],
+    }
+    runWithWebTools(source, () => {
+      const result = prepareManagedWebTools(source, "responses", {
+        nativeResponses: true,
+      })
+      expect(result.payload).toEqual({
+        ...source,
+        include: [
+          "reasoning.encrypted_content",
+          "web_search_call.action.sources",
+        ],
+      })
+      expect(source.include).toEqual(["reasoning.encrypted_content"])
+      expect(result.managed.size).toBe(0)
+    })
   },
 )
 

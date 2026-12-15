@@ -109,7 +109,7 @@ Save the selected profile and reopen Desktop.
 1. Start **Sign in** from Desktop's gateway connection.
 2. Check that the device code in the browser matches the one shown by Desktop.
 3. Approve with the existing **Copilot API gateway or inference key**. The form
-   does not take a Groq provider key, GitHub token, or Anthropic account password.
+   does not take a transcription provider key, GitHub token, or Anthropic account password.
 4. Return to Desktop and let its sign-in finish. Restart sign-in if the displayed
    code expires.
 

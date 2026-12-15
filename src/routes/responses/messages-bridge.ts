@@ -966,9 +966,8 @@ async function dispatchResponsesMessages(options: {
   const managedRounds: Array<ManagedWebRound> = []
   const dispatchOptions = {
     ...options.dispatchOptions,
-    // Copied before the loop's next send, as the model received it.
     onManagedWebRound: (round: ManagedWebRound) => {
-      managedRounds.push(structuredClone(round))
+      managedRounds.push(round)
     },
   }
   const updates = requestProgressUpdates({

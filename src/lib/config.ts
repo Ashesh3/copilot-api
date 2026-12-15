@@ -9,6 +9,10 @@ import {
 } from "~/lib/storage/domain-settings"
 import { StorageSchemaError } from "~/lib/storage/errors"
 import { normalizeSettingsJson } from "~/lib/storage/settings-repository"
+import {
+  TRANSCRIPTION_PROVIDERS,
+  type TranscriptionProvider,
+} from "~/lib/transcription-models"
 
 export interface AppConfig {
   auth?: {
@@ -23,8 +27,11 @@ export interface AppConfig {
   >
   useFunctionApplyPatch?: boolean
   compactUseSmallModel?: boolean
-  groqApiKey?: string
+  transcriptionProvider?: TranscriptionProvider
   groqModel?: string
+  /** Only legacy import and test fixtures use inline keys. */
+  groqApiKey?: string
+  geminiApiKey?: string
   codexCleanupModel?: string
   permissionReviewModel?: string
   permissionReviewAllowAll?: boolean
@@ -184,8 +191,10 @@ const appConfigSchema = z.looseObject({
   modelReasoningEfforts: z.record(z.string(), reasoningEffortSchema).optional(),
   useFunctionApplyPatch: z.boolean().optional(),
   compactUseSmallModel: z.boolean().optional(),
-  groqApiKey: z.string().optional(),
+  transcriptionProvider: z.enum(TRANSCRIPTION_PROVIDERS).optional(),
   groqModel: z.string().optional(),
+  groqApiKey: z.string().optional(),
+  geminiApiKey: z.string().optional(),
   codexCleanupModel: z.string().optional(),
   permissionReviewModel: z
     .string()
@@ -251,13 +260,20 @@ export async function mergeConfigWithDefaults(): Promise<AppConfig> {
   return appConfigFromJson(merged)
 }
 
+function validateStoredConfig(config: AppConfig): JsonValue {
+  if (config.groqApiKey || config.geminiApiKey)
+    throw new StorageSchemaError(
+      "Transcription keys must use stored credentials",
+    )
+  return validateAppConfigJson(config)
+}
+
 export async function writeConfig(config: AppConfig): Promise<void> {
-  const value = validateAppConfigJson(config)
   if (testConfig !== null) {
-    testConfig = appConfigFromJson(value)
+    testConfig = appConfigFromJson(config)
     return
   }
-  await writeSetting("app", value)
+  await writeSetting("app", validateStoredConfig(config))
 }
 
 export async function updateConfig(
@@ -271,7 +287,7 @@ export async function updateConfig(
   const committed = await updateSetting("app", (value) => {
     if (value === undefined)
       throw new StorageSchemaError("App configuration is not initialized")
-    return validateAppConfigJson(updater(appConfigFromJson(value)))
+    return validateStoredConfig(updater(appConfigFromJson(value)))
   })
   return appConfigFromJson(committed)
 }

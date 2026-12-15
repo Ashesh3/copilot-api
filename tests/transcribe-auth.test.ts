@@ -1,6 +1,7 @@
 import "./helpers/auth-misc-data-dir"
 
-import { afterAll, beforeEach, expect, mock, test } from "bun:test"
+import { afterAll, beforeEach, expect, mock, spyOn, test } from "bun:test"
+import consola from "consola"
 import { createHash } from "node:crypto"
 
 import { setConfigForTest } from "../src/lib/config"
@@ -207,6 +208,100 @@ test("managed allowlist accepts a different IPv6 address for transcribe", async 
   })
 
   expect(response.status).toBe(200)
+})
+
+test("Codex dictation normalizes WebM and returns only Gemini transcript text", async () => {
+  setConfigForTest({
+    auth: { apiKeys: ["config-secret"] },
+    transcriptionProvider: "gemini",
+    geminiApiKey: "fixture-gemini",
+  })
+  fetchMock.mockImplementationOnce(() =>
+    Response.json({
+      candidates: [{ content: { parts: [{ text: "A desktop transcript." }] } }],
+    }),
+  )
+  const form = new FormData()
+  form.append(
+    "file",
+    new Blob(["recording"], { type: "audio/webm;codecs=opus" }),
+    "audio.webm",
+  )
+  form.append("language", "fr-FR")
+  const request = () =>
+    server.request("/transcribe", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer config-secret",
+        "x-copilot-peer-ip": "127.0.0.1",
+        "x-forwarded-for": "203.0.113.50",
+      },
+      body: form,
+    })
+  const response = await request()
+  expect(response.status).toBe(200)
+  expect(await response.json()).toEqual({ text: "A desktop transcript." })
+  const init = fetchMock.mock.calls[0][1]
+  expect(new Headers(init?.headers).get("x-goog-api-key")).toBe(
+    "fixture-gemini",
+  )
+  expect(JSON.parse(init?.body as string)).toMatchObject({
+    contents: [{ parts: [{ inlineData: { mimeType: "audio/webm" } }] }],
+    generationConfig: {
+      audioTranscriptionConfig: { languageCodes: ["fr-FR"] },
+    },
+  })
+  fetchMock.mockImplementationOnce(() => {
+    throw new Error("private network details")
+  })
+  const failed = await request()
+  expect(failed.status).toBe(502)
+  expect(await failed.text()).not.toContain("private network details")
+})
+
+test("transcribe logs only safe diagnostics for configuration, provider and transport errors", async () => {
+  const entries: Array<Array<unknown>> = []
+  function capture(...values: Array<unknown>) {
+    entries.push(values)
+  }
+  const log = spyOn(consola, "error").mockImplementation(
+    Object.assign(capture, { raw: capture }),
+  )
+  const form = new FormData()
+  form.append("file", new Blob(["private audio"]), "clip.wav")
+  const request = () =>
+    server.request("/transcribe", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer config-secret",
+        "x-copilot-peer-ip": "127.0.0.1",
+        "x-forwarded-for": "203.0.113.50",
+      },
+      body: form,
+    })
+  try {
+    for (const status of [401, 429]) {
+      fetchMock.mockImplementationOnce(
+        () => new Response("private transcript", { status }),
+      )
+      expect((await request()).status).toBe(502)
+    }
+    fetchMock.mockImplementationOnce(() => {
+      throw new Error("private network error")
+    })
+    expect((await request()).status).toBe(502)
+    setConfigForTest({ auth: { apiKeys: ["config-secret"] } })
+    expect((await request()).status).toBe(502)
+    const message = "[transcribe] Transcription failed"
+    expect(entries).toEqual([
+      [message, { category: "upstream", status: 401 }],
+      [message, { category: "upstream", status: 429 }],
+      [message, { category: "request_or_response" }],
+      [message, { category: "configuration" }],
+    ])
+  } finally {
+    log.mockRestore()
+  }
 })
 
 test("transcribe: a valid bearer directly authorizes and persists the IP fallback", async () => {

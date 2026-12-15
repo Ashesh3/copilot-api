@@ -75,7 +75,7 @@ feature-flag limitations.
 | OpenAI Embeddings | `POST /v1/embeddings` | Copilot embeddings or a configured custom embedding provider |
 | Copilot Decisions | `POST /v1/decisions` | Native structured predicate, choice, and score evaluations for models that advertise `/v1/decisions` |
 | Copilot Images | `POST /v1/images/generations`, `POST /v1/images/edits` | Native non-streaming image generation and JSON or multipart editing for models that advertise those endpoints |
-| OpenAI Audio Transcriptions | `POST /v1/audio/transcriptions` | OpenAI-compatible multipart transcription backed by Groq; `whisper-1` maps to the configured Groq Whisper model |
+| OpenAI Audio Transcriptions | `POST /v1/audio/transcriptions` | OpenAI-compatible multipart transcription; `whisper-1` uses the selected Groq or Gemini model |
 | Anthropic Messages | `POST /v1/messages` | Streaming and non-streaming Messages translation, including native routing where available |
 | Anthropic token count | `POST /v1/messages/count_tokens` | Compatibility token counting |
 | Google Generative AI | `POST /v1/models/:model:generateContent` | Non-streaming Google request and response translation |
@@ -124,9 +124,16 @@ no caller tools are present. Both can search or open a specific HTTP(S) URL.
 **GitHub retrieves webpages; the gateway does not download,
 parse, or cache them, and has no local-fetch fallback.**
 
-- For gateway-managed search, plain queries keep the Copilot MCP path. Include an exact URL in the
-  query to read a page through GitHub's hosted Responses `web_search` tool and
-  its `open_page` capability. Native hosted Responses tools remain unchanged.
+- Native Responses requests ask for [the full list of consulted URLs](https://developers.openai.com/api/docs/guides/tools-web-search?api-mode=responses)
+  via `web_search_call.action.sources`, in addition to citations in the answer.
+- Gateway-managed searches and Codex `/alpha/search` return individual sources
+  to the model with their titles, sites, exact URLs and available descriptions.
+  When Copilot MCP supplies only a generated answer with citations, the gateway
+  labels the associated passages as **cited context**, not page excerpts.
+  An uncited generated answer with no links is not a search result. The gateway
+  cannot supply hits or page text GitHub did not return.
+- Include an exact URL in the query to read a page through GitHub's hosted
+  Responses `web_search` tool and its `open_page` capability.
 - For translated/custom clients, page reading uses an eligible Responses model
   from the selected Copilot account's live catalog without changing the parent
   conversation's model or account. This auxiliary inference uses Copilot quota;
@@ -136,6 +143,10 @@ parse, or cache them, and has no local-fetch fallback.**
   upstream `open_page` action and successful extraction result are required.
   Unsupported capabilities and failed retrievals return errors, not search
   snippets presented as fetched content.
+- Codex `search_query` accepts one to eight queries per request. Each distinct
+  query goes to Copilot separately, with site, recency and location terms when
+  supplied. The gateway does not send the conversation or `web.run` instructions
+  as search terms. It preserves every returned snippet under its source URL.
 - Codex `web.run` commands with exact URLs are forwarded to hosted page reading.
   Page references/line numbers from a separate browser session are not locally
   cached or resolved; provide the source URL and the information to extract.
@@ -283,7 +294,7 @@ presenting the repaired total as complete.
 - Claude Code Messages, scoped OAuth, authenticated Remote Control,
   environments, sessions, feature flags, and opt-in Direct Connect stubs.
 - Codex Desktop dictation, transcript cleanup, and Statsig override support.
-- Groq-backed speech-to-text for voice and dictation endpoints.
+- Switchable Groq and Gemini speech-to-text for voice and dictation endpoints.
 
 ## Quick start
 
@@ -348,12 +359,18 @@ OPENAI_API_KEY=replace-with-gateway-key
 
 Ordinary inference routes require credentials even on loopback.
 
-Audio transcription uses the same `/v1` base URL and gateway key. It requires
-a Groq API key stored through the dashboard:
+Audio transcription uses the same `/v1` base URL and gateway key. In
+**Settings → Speech transcription**, choose the provider and model, enter
+that provider's API key, and save. Each provider keeps its own key, so you
+can switch back without entering it again. Keys are masked; reveal and copy
+require an administrator session and the usual CSRF/Origin checks.
 
-In **Settings → Speech transcription**, the current key is masked and has
-eye/copy controls. Revealing it requires your administrator session and the
-same CSRF/Origin protections as other stored credentials.
+- [Groq](https://console.groq.com/docs/speech-to-text): `whisper-large-v3-turbo`
+  (default) or `whisper-large-v3`. An existing Groq key and model continue to work.
+- [Google Gemini](https://ai.google.dev/gemini-api/docs/generate-content/transcribe):
+  `gemini-transcribe-1` with a Gemini API key. The gateway sends recorded audio
+  to the Gemini Developer API, including buffered chunks from voice clients.
+  No Google Cloud project, region, or separate Live API connection is needed.
 
 ```sh
 curl http://127.0.0.1:4141/v1/audio/transcriptions \
@@ -363,14 +380,14 @@ curl http://127.0.0.1:4141/v1/audio/transcriptions \
   -F "response_format=json"
 ```
 
-The `whisper-1` compatibility name maps to `groqModel`, which defaults to
-`whisper-large-v3-turbo`. Groq-native `whisper-large-v3` and
-`whisper-large-v3-turbo` model IDs are also accepted. OpenAI-only GPT
-transcription and diarization models are rejected with an OpenAI-shaped `400`
-because Groq cannot serve those model contracts. The Whisper-compatible
-`json`, `text`, `verbose_json`, `srt`, and `vtt` response formats are supported;
-SRT and VTT are rendered from Groq's verbose segment timestamps. Other
-multipart fields are forwarded unchanged.
+`whisper-1` follows the dashboard selection. You can also request an exact
+model ID from the active provider. A different provider's model, OpenAI-only
+GPT transcription models and diarization models return `400` rather than
+silently sending the recording elsewhere. Supported formats are `json`,
+`text`, `verbose_json`, `srt` and `vtt`. Gemini `verbose_json` requires PCM WAV
+and `timestamp_granularities[]=word`. See
+[transcription compatibility](docs/copilot-api-compatibility.md#audio-transcription-compatibility)
+for provider-specific options.
 
 Copilot Decisions models score supplied content against named questions
 instead of generating text. They use the same `/v1` base URL and gateway key:
@@ -498,7 +515,7 @@ For the native dictation microphone, use the gateway's interactive sign-in and
 enable `dictationEnabled`. A static key alone does not expose that microphone in
 Desktop 4.4212.0. The sign-in page accepts an existing gateway or inference key;
 no Claude account is needed for this gateway flow. Speech transcription requires
-the existing Groq configuration. See
+a provider configured in **Settings → Speech transcription**. See
 [Claude Desktop local setup](docs/claude-desktop-setup.md) for Windows profile
 selection, editable configuration, sign-in, microphone verification, and Nginx
 troubleshooting. The [dictation reference](docs/claude-desktop-dictation.md)
@@ -1081,7 +1098,7 @@ inference.
   SSE, and WebSocket requests retain the review policy, JSON schema, tools,
   parent metadata, and original response model name. This uses ordinary
   Copilot inference, matching Copilot's assisted-approval transport.
-- `POST /transcribe` provides dictation through Groq speech-to-text.
+- `POST /transcribe` provides dictation through the selected speech provider.
 - `POST /v1/audio/transcriptions` provides the separately authenticated
   OpenAI-compatible transcription API.
 - `POST /codex/responses` provides configurable transcript cleanup.
@@ -1213,11 +1230,9 @@ prerequisite. The canonical setup, gateway rollout, verification, rollback, and
 troubleshooting procedure is in
 [docs/codex-desktop-managed-auth.md](docs/codex-desktop-managed-auth.md).
 
-Configure the stored Groq credential in the dashboard's credential settings to
-enable speech transcription. `GROQ_API_KEY` is consumed only by explicit legacy
-import, not by normal startup. Set `groqModel` in the database-backed application settings to
-change the model used for
-`whisper-1` and the Codex/voice paths. The voice WebSocket endpoint is
+**Settings → Speech transcription** controls `whisper-1`, Codex dictation,
+Claude Desktop dictation and Claude Code voice. Configure keys in the dashboard,
+not in environment variables. The voice WebSocket endpoint is
 `/api/ws/speech_to_text/voice_stream`. It authenticates the upgrade with an
 OAuth `voice:transcribe` entitlement (derived for Claude Code from
 `user:inference`) before allocating audio state. It also validates any supplied
@@ -1431,7 +1446,7 @@ environment variables take precedence.
 **Upgrading to 5.0.0:** the bundled 1Password/Varlock integration is removed.
 Put actual deployment values in `.env` or the process environment before
 updating the container.
-This does not change database-backed account, gateway, provider, or Groq keys.
+This does not change database-backed account, gateway, provider, or transcription keys.
 
 | Variable | Scope | Purpose |
 | --- | --- | --- |

@@ -3,6 +3,7 @@ import { z } from "zod"
 
 import type { CustomProviderConfig } from "~/lib/config"
 import type { MutationContext, SqlSession, Storage } from "~/lib/storage/types"
+import type { TranscriptionProvider } from "~/lib/transcription-models"
 
 import { maskSecret } from "~/lib/credential-value"
 import { StorageSchemaError } from "~/lib/storage/errors"
@@ -15,6 +16,7 @@ import {
 export interface ProviderSnapshot {
   readonly providers: Array<CustomProviderConfig>
   readonly groqApiKey?: string
+  readonly geminiApiKey?: string
 }
 
 export interface ProviderInput extends CustomProviderConfig {
@@ -145,23 +147,61 @@ export async function loadCustomProviderSnapshotFromSession(
     sql: `${providerSelect} AND p.enabled=1 ORDER BY p.created_at,p.id`,
     args: [],
   })
-  const groqApiKey = await readGroqSecret(session)
+  const keys = await readTranscriptionSecrets(session)
   return freeze({
     providers: rows.map((row) => decodeProvider(row)),
-    ...(groqApiKey === null ? {} : { groqApiKey }),
+    ...(keys.groq && { groqApiKey: keys.groq }),
+    ...(keys.gemini && { geminiApiKey: keys.gemini }),
   })
 }
 
-async function readGroqSecret(session: SqlSession): Promise<string | null> {
+async function readTranscriptionSecrets(session: SqlSession) {
   const rows = await session.query({
-    sql: "SELECT secret_value FROM capi_service_secrets WHERE service='groq'",
+    sql: "SELECT service,secret_value FROM capi_service_secrets WHERE service IN ('groq','gemini')",
     args: [],
   })
-  if (rows.length === 0) return null
-  const value = rows[0].secret_value
-  if (typeof value !== "string" || !value.trim())
-    throw new StorageSchemaError("Invalid Groq credential record")
-  return value
+  const keys: Partial<Record<TranscriptionProvider, string>> = {}
+  for (const { service, secret_value: value } of rows) {
+    if (
+      (service !== "groq" && service !== "gemini")
+      || typeof value !== "string"
+      || !value.trim()
+    )
+      throw new StorageSchemaError("Invalid transcription credential record")
+    keys[service] = value
+  }
+  return keys
+}
+
+export function transcriptionKeyStatus(credential?: string) {
+  return {
+    apiKeyConfigured: Boolean(credential),
+    maskedValue: credential ? maskSecret(credential) : null,
+  }
+}
+
+interface SecretUpdate {
+  apiKey?: string
+  clearApiKey?: boolean
+}
+
+export async function writeTranscriptionSecret(
+  session: SqlSession,
+  service: TranscriptionProvider,
+  input: SecretUpdate,
+) {
+  const apiKey = input.apiKey?.trim()
+  if (input.clearApiKey)
+    await session.execute({
+      sql: "DELETE FROM capi_service_secrets WHERE service=?",
+      args: [service],
+    })
+  else if (apiKey)
+    await session.execute({
+      sql: "INSERT INTO capi_service_secrets(service,secret_value,updated_at) VALUES(?,?,?) ON CONFLICT(service) DO UPDATE SET secret_value=excluded.secret_value,updated_at=excluded.updated_at",
+      args: [service, apiKey, Date.now()],
+    })
+  return { service }
 }
 
 export function loadCustomProviderSnapshot(
@@ -272,7 +312,7 @@ function mergedProviderHeaders(
   return headers
 }
 
-function bindProviderMutation(
+export function bindProviderMutation(
   context: MutationContext,
   kind: string,
   input: unknown,
@@ -307,23 +347,47 @@ async function listProviderSummaries(
     )
   })
 }
+
 export function createProvidersRepository(storage: Storage) {
+  function secretWriter(service: TranscriptionProvider) {
+    return async (input: SecretUpdate, context: MutationContext) => {
+      if (
+        (input.apiKey !== undefined && typeof input.apiKey !== "string")
+        || (input.clearApiKey !== undefined
+          && typeof input.clearApiKey !== "boolean")
+        || (input.clearApiKey && input.apiKey?.trim())
+      )
+        throw new TypeError("Invalid transcription credential input")
+      const apiKey = input.apiKey?.trim()
+      const clear = input.clearApiKey === true
+      const bound = bindProviderMutation(context, `${service}.update`, {
+        apiKey,
+        clear,
+      })
+      return runMutation(storage, bound, (session) =>
+        writeTranscriptionSecret(session, service, {
+          apiKey,
+          clearApiKey: clear,
+        }),
+      )
+    }
+  }
   return {
     storage,
-    groqStatus() {
-      return storage.read(async (session) => {
-        const credential = await readGroqSecret(session)
-        return {
-          apiKeyConfigured: credential !== null,
-          maskedValue: credential === null ? null : maskSecret(credential),
-          revision: await readStoreRevision(session),
-        }
-      })
+    setGroqSecret: secretWriter("groq"),
+    setGeminiSecret: secretWriter("gemini"),
+    transcriptionKeyStatus(service: TranscriptionProvider) {
+      return storage.read(async (session) => ({
+        ...transcriptionKeyStatus(
+          (await readTranscriptionSecrets(session))[service],
+        ),
+        revision: await readStoreRevision(session),
+      }))
     },
-    async revealGroq() {
+    async revealTranscriptionKey(service: TranscriptionProvider) {
       return storage.read(async (session) => {
-        const credential = await readGroqSecret(session)
-        if (credential === null) return null
+        const credential = (await readTranscriptionSecrets(session))[service]
+        if (!credential) return null
         return { credential, revision: await readStoreRevision(session) }
       })
     },
@@ -372,37 +436,6 @@ export function createProvidersRepository(storage: Storage) {
           args: [id],
         })
         return { id, removed: removed.rowsAffected > 0 }
-      })
-    },
-    async setGroqSecret(
-      input: { apiKey?: string; clearApiKey?: boolean },
-      context: MutationContext,
-    ) {
-      if (
-        (input.apiKey !== undefined && typeof input.apiKey !== "string")
-        || (input.clearApiKey !== undefined
-          && typeof input.clearApiKey !== "boolean")
-        || (input.clearApiKey && input.apiKey?.trim())
-      )
-        throw new TypeError("Invalid Groq credential input")
-      const apiKey = input.apiKey?.trim()
-      const clear = input.clearApiKey === true
-      const bound = bindProviderMutation(context, "groq.update", {
-        apiKey,
-        clear,
-      })
-      return runMutation(storage, bound, async (session) => {
-        if (clear)
-          await session.execute({
-            sql: "DELETE FROM capi_service_secrets WHERE service='groq'",
-            args: [],
-          })
-        else if (apiKey)
-          await session.execute({
-            sql: "INSERT INTO capi_service_secrets(service,secret_value,updated_at) VALUES('groq',?,?) ON CONFLICT(service) DO UPDATE SET secret_value=excluded.secret_value,updated_at=excluded.updated_at",
-            args: [apiKey, Date.now()],
-          })
-        return { service: "groq" }
       })
     },
   }

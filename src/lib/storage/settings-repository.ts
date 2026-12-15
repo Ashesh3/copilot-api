@@ -153,17 +153,25 @@ interface SettingsMarker {
   documentRevision: number
 }
 
-async function replaceDocument(
+/** Apply a settings edit inside a shared mutation, e.g. alongside a credential. */
+export async function replaceDocument(
   session: SqlSession,
-  document: { namespace: SettingsNamespace; value: JsonValue },
+  document: {
+    namespace: SettingsNamespace
+    value: JsonValue | ((previous: JsonValue | undefined) => JsonValue)
+  },
   options: SettingsRepositoryOptions,
 ): Promise<SettingsMarker> {
-  const { namespace, value } = document
+  const { namespace } = document
   const rows = await session.query({
     sql: "SELECT namespace, value_json, revision FROM capi_settings WHERE namespace = ?",
     args: [namespace],
   })
   const previous = rows[0] ? decodeDocument(rows[0], options) : undefined
+  const value =
+    typeof document.value === "function" ?
+      validateValue(namespace, document.value(previous?.value), options)
+    : document.value
   const storedValue = rows[0] ? decodeDocument(rows[0], {}).value : undefined
   if (previous && JSON.stringify(storedValue) === JSON.stringify(value))
     return { namespace, documentRevision: previous.revision }

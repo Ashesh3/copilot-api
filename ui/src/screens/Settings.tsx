@@ -35,6 +35,7 @@ import {
   clearIpAllowlist,
   ipAddressPlaceholder,
   loadSettingsBundle,
+  transcriptionProviderNames,
   type IpAllowlistEntry,
   type SettingsBundle,
   type TrustedJwtDigestEntry,
@@ -407,8 +408,8 @@ export default function SettingsScreen() {
                   enabled={data.settings.sentryEnabled}
                 />
                 <ServerStatus
-                  label="Groq"
-                  enabled={data.settings.groqEnabled}
+                  label={`Transcription (${transcriptionProviderNames[data.settings.transcriptionProvider]})`}
+                  enabled={data.settings.transcriptionEnabled}
                 />
                 <ServerStatus
                   label="Debug mode"
@@ -430,7 +431,7 @@ export default function SettingsScreen() {
               <Heading level={2} id="settings-credentials-heading">
                 Credentials &amp; models
               </Heading>
-              <StoredCredentials />
+              <StoredCredentials onSaved={reload} />
               <Card className="settings-card">
                 <VStack gap={3}>
                   <Heading level={3}>Codex Dictation Cleanup</Heading>

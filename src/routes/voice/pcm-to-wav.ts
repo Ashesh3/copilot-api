@@ -44,3 +44,57 @@ function writeString(view: DataView, offset: number, str: string): void {
     view.setUint8(offset + i, str.codePointAt(i) ?? 0)
   }
 }
+
+interface PcmFormat {
+  rate: number
+  frameSize: number
+}
+
+function pcmFormat(wav: Buffer, offset: number): PcmFormat | undefined {
+  const channels = wav.readUInt16LE(offset + 2)
+  const rate = wav.readUInt32LE(offset + 4)
+  const frameSize = wav.readUInt16LE(offset + 12)
+  const bits = wav.readUInt16LE(offset + 14)
+  if (
+    wav.readUInt16LE(offset) !== 1
+    || !rate
+    || !frameSize
+    || frameSize !== channels * Math.ceil(bits / 8)
+    || wav.readUInt32LE(offset + 8) !== rate * frameSize
+  )
+    return
+  return { rate, frameSize }
+}
+
+// A last word offset excludes trailing silence. Count complete PCM frames in
+// the RIFF data chunk instead, skipping other chunks and their padding.
+export function pcmWavDuration(bytes: Uint8Array): number | undefined {
+  const wav = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (
+    wav.length < 12
+    || wav.toString("latin1", 0, 4) !== "RIFF"
+    || wav.toString("latin1", 8, 12) !== "WAVE"
+    || wav.readUInt32LE(4) + 8 !== wav.length
+  )
+    return
+  let format: PcmFormat | undefined
+  let dataSize: number | undefined
+  let offset = 12
+  while (offset + 8 <= wav.length) {
+    const chunk = wav.toString("latin1", offset, offset + 4)
+    const size = wav.readUInt32LE(offset + 4)
+    offset += 8
+    if (offset + size > wav.length) return
+    if (chunk === "fmt ") {
+      if (format || size < 16) return
+      format = pcmFormat(wav, offset)
+      if (!format) return
+    } else if (chunk === "data") {
+      if (dataSize !== undefined) return
+      dataSize = size
+    }
+    offset += size + (size % 2)
+  }
+  if (!format || !dataSize || dataSize % format.frameSize !== 0) return
+  return dataSize / format.frameSize / format.rate
+}

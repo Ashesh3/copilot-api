@@ -340,6 +340,13 @@ function patchManagedNode(
       Reflect.deleteProperty(action, key)
     next.action = { ...action, ...managedWebSearchAction(updates.input) }
   }
+  // Discard stale derived links, but never alter a protected action.
+  if (
+    isRecord(next.action)
+    && !nativeWebOpaqueNode(next.action)
+    && (updates.result.changed || next.action.type !== "search")
+  )
+    Reflect.deleteProperty(next.action, "sources")
   next.encrypted_content = state
 }
 

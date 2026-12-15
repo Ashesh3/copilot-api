@@ -1,4 +1,4 @@
-import type { TranscriptionResult } from "~/routes/voice/groq-stt"
+import type { TranscriptionResult } from "~/routes/voice/transcription"
 
 export const DICTATION_PCM_BYTES_PER_SECOND = 32_000
 export const DICTATION_BATCH_BYTES = 30 * DICTATION_PCM_BYTES_PER_SECOND

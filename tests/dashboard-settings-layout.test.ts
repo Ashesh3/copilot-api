@@ -9,7 +9,13 @@ import { createElement } from "../ui/node_modules/react/index.js"
 
 const settingsBundle = {
   credentials: [],
-  groq: false,
+  transcription: {
+    provider: "gemini",
+    groqModel: "whisper-large-v3",
+    groq: { apiKeyConfigured: true, maskedValue: "groq-...xture" },
+    gemini: { apiKeyConfigured: false, maskedValue: null },
+    revision: 3,
+  },
   settings: {
     version: "2.0.10",
     port: "4141",
@@ -17,7 +23,10 @@ const settingsBundle = {
     authEnabled: true,
     multiToken: false,
     sentryEnabled: false,
-    groqEnabled: false,
+    groqEnabled: true,
+    transcriptionProvider: "gemini",
+    transcriptionModel: "gemini-transcribe-1",
+    transcriptionEnabled: false,
     dataDir: "F:/copilot-api-data",
     debug: false,
     verbose: false,
@@ -166,6 +175,20 @@ test("settings groups credentials, access controls and administration after a co
   expect(administration).toContain("Administrator password")
   expect(administration).toContain("Export database")
   expect(markup).not.toContain('role="tablist"')
+})
+
+test("speech settings show only the selected provider's model and credential status", () => {
+  const markup = renderSettings()
+  const speech = markup.slice(
+    markup.indexOf("Speech transcription"),
+    markup.indexOf("Codex Dictation Cleanup"),
+  )
+  expect(markup).toContain("Transcription (Google Gemini): No")
+  expect(speech).toContain("Transcription provider")
+  expect(speech).toContain("gemini-transcribe-1")
+  expect(speech).toContain("Google Gemini API key")
+  expect(speech).not.toContain("groq-...xture")
+  expect(speech).not.toContain("whisper-large-v3")
 })
 
 test("settings provides one complete SQLite export with current password and sensitive-file copy", () => {

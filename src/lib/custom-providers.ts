@@ -3,6 +3,7 @@ import consola from "consola"
 import { events } from "fetch-event-stream"
 
 import type {
+  AppConfig,
   CustomProviderConfig,
   CustomProviderModelConfig,
 } from "~/lib/config"
@@ -67,6 +68,11 @@ import {
   getRequestSnapshot,
 } from "~/lib/storage/request-snapshot"
 import { getStorageRuntime } from "~/lib/storage/runtime"
+import {
+  GEMINI_TRANSCRIPTION_MODEL,
+  GROQ_TRANSCRIPTION_MODELS,
+  type TranscriptionProvider,
+} from "~/lib/transcription-models"
 import { isAbortLikeError } from "~/services/copilot/transport-retry"
 import { runManagedWebRequest } from "~/services/web/tool-loop"
 
@@ -288,6 +294,31 @@ export function getGroqApiKey(): string | undefined {
   const test = getConfigForTest()
   if (test) return test.groqApiKey
   return getCurrentSnapshot(getStorageRuntime().snapshot).providers?.groqApiKey
+}
+
+/** Resolve selection and credentials from the same immutable request snapshot. */
+export function getTranscriptionConfig(): {
+  provider: TranscriptionProvider
+  model: string
+  apiKey: string | undefined
+} {
+  const test = getConfigForTest()
+  const snapshot =
+    test ? undefined : getCurrentSnapshot(getStorageRuntime().snapshot)
+  const app =
+    test ?? (snapshot?.documents.get("app")?.value as AppConfig | undefined)
+  const keys = test ?? snapshot?.providers
+  if (app?.transcriptionProvider === "gemini")
+    return {
+      provider: "gemini",
+      model: GEMINI_TRANSCRIPTION_MODEL,
+      apiKey: keys?.geminiApiKey,
+    }
+  return {
+    provider: "groq",
+    model: app?.groqModel?.trim() || GROQ_TRANSCRIPTION_MODELS[0],
+    apiKey: keys?.groqApiKey,
+  }
 }
 
 export function getCustomProviderModels(): Array<CustomProviderModelListing> {

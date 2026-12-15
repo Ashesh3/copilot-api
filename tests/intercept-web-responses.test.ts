@@ -178,6 +178,44 @@ describe("editable Responses hosted web records", () => {
     expect(patch(body, view, [])).toBe(body)
   })
 
+  test("editing managed evidence drops stale public source URLs", () => {
+    const body = JSON.stringify({
+      output: [
+        {
+          ...managed,
+          action: {
+            type: "search",
+            query: "old query",
+            sources: native.action.sources,
+          },
+        },
+      ],
+    })
+    const changed = patch(body, parse(body, "response"), [
+      { op: "replace", id: "out-0-result", content: "redacted" },
+    ])
+    const node = firstNode(changed, "output")
+    expect(node.action).not.toHaveProperty("sources")
+    expect(
+      readManagedWebSearchReplay(node.encrypted_content)?.toolResult.content,
+    ).toBe("redacted")
+  })
+
+  test("editing managed evidence leaves signed action sources intact", () => {
+    const action = { ...native.action, signature: "ACTION_SIGNATURE" }
+    const body = JSON.stringify({ output: [{ ...managed, action }] })
+    const view = parse(body, "response")
+    expect(view.items[0].opaque).toBe(true)
+    const changed = patch(body, view, [
+      { op: "replace", id: "out-0-result", content: "redacted" },
+    ])
+    const node = firstNode(changed, "output")
+    expect(node.action).toEqual(action)
+    expect(
+      readManagedWebSearchReplay(node.encrypted_content)?.toolResult.content,
+    ).toBe("redacted")
+  })
+
   test("known managed calls replay edited arguments and actual result content", async () => {
     const body = JSON.stringify({ output: [managed] })
     const view = parse(body, "response")
@@ -597,6 +635,7 @@ describe("editable Responses hosted web records", () => {
         type: "future_native_payload",
         data: "ACTION_SECRET",
         query: "private query",
+        sources: native.action.sources,
       },
     }
     const body = JSON.stringify({ input: [node] })

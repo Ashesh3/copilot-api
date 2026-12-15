@@ -342,11 +342,10 @@ function addConfigCredentials(
     })
   }
   delete config.auth
-  const groq = env("GROQ_API_KEY") ?? config.groqApiKey
-  if (groq)
+  if (config.groqApiKey)
     add("capi_service_secrets", {
       service: "groq",
-      secret_value: text(groq),
+      secret_value: text(config.groqApiKey),
       updated_at: 0,
     })
   delete config.groqApiKey

@@ -46,7 +46,7 @@ authentication model is documented in the main README.
 | Decisions | `POST /v1/decisions` | `POST /decisions`; native JSON passthrough, no dialect translation |
 | Image generation | `POST /v1/images/generations` | `POST /images/generations`; native JSON passthrough, no streaming |
 | Image editing | `POST /v1/images/edits` | `POST /images/edits`; native JSON or multipart passthrough, no streaming |
-| Audio transcriptions | `POST /v1/audio/transcriptions` | No prefix-free alias; Groq-backed Whisper compatibility |
+| Audio transcriptions | `POST /v1/audio/transcriptions` | No prefix-free alias; Groq or Gemini via the dashboard selection |
 | Search compatibility | `POST /v1/alpha/search` | `POST /alpha/search` |
 | Google-style generation | `POST /v1beta/models/:model:generateContent` | `POST /v1/models/:model:generateContent`; `POST /models/:model:generateContent` |
 | Google-style streaming | `POST /v1beta/models/:model:streamGenerateContent` | `POST /v1/models/:model:streamGenerateContent`; `POST /models/:model:streamGenerateContent` |
@@ -63,18 +63,22 @@ change the inference contracts described here.
 
 `POST /v1/audio/transcriptions` accepts the OpenAI multipart request shape and
 uses the gateway's normal inference authentication. The required `file` and
-`model` fields are validated locally. Other multipart fields, including
-`language`, `prompt`, `temperature`, and timestamp controls, are forwarded to
-Groq without local rewriting. JSON, text, and verbose JSON responses pass
-through; SRT and VTT are rendered from Groq verbose segment timestamps.
+`model` fields are validated locally. The OpenAI Whisper alias uses the model
+in **Settings → Speech transcription**. The README lists the current model
+IDs. Exact IDs work only for the selected provider; unsupported IDs receive
+an OpenAI-shaped `400`.
 
-The OpenAI Whisper compatibility name maps to the configured `groqModel`, whose
-default and currently accepted native model IDs are documented in the README.
-Models whose contracts Groq cannot serve, including OpenAI GPT transcription
-and diarization models, receive a local OpenAI-shaped `400` instead of silent
-substitution. Groq response bodies, status codes, content types, and text or
-subtitle formats are preserved. Requests and upstream outcomes appear in
-routing telemetry under the Groq provider without recording audio contents.
+- Groq receives other multipart fields unchanged. JSON, text and verbose JSON
+  come from Groq; SRT and VTT use Groq segment timestamps.
+- With Google Gemini, the gateway sends the recording
+  inline to `generateContent` and converts the transcript to the requested
+  format, using Gemini word timing for subtitles. For `verbose_json` use a
+  PCM WAV file with `timestamp_granularities[]=word`. The gateway measures
+  duration from PCM frames and returns timed words, not Whisper decoder
+  statistics. Gemini rejects unsupported parameters such as `prompt`,
+  `temperature` and `stream=true` with a `400` naming the field.
+
+Routing telemetry identifies the selected provider and model, not the audio.
 
 `generateContent`, `streamGenerateContent`, and `countTokens` are supported
 public Google actions on each listed route prefix. Count requests return
@@ -248,7 +252,9 @@ Gateway-managed web search on this bridge returns every round, not only the
 last one. Each earlier round's thinking and text become reasoning items and
 `commentary` messages, and each managed call becomes a completed
 `web_search_call` (`ws_` plus the tool-use ID) showing its query or opened
-page. The call's `encrypted_content` holds the exact Messages `tool_use` and
+page. For structured or cited results, `action.sources` lists the source URLs;
+descriptions and cited context stay in tool history. The call's
+`encrypted_content` holds the exact Messages `tool_use` and
 `tool_result` the loop sent, under the `capi_anthropic_web_search_v1:` tag, so
 a later turn rebuilds the same assistant and user turns: parallel calls stay
 in one assistant turn with their results together in the next user turn. A

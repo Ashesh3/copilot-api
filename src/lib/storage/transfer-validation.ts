@@ -87,6 +87,7 @@ function hasLegacyCredentialValues(value: object): boolean {
       && (!Array.isArray(value.customProviders)
         || value.customProviders.length > 0))
     || ("groqApiKey" in value && value.groqApiKey !== "")
+    || ("geminiApiKey" in value && value.geminiApiKey !== "")
   )
 }
 
