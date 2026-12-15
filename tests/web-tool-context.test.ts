@@ -338,6 +338,34 @@ test.each(["web_search", "web_search_preview"])(
   },
 )
 
+test.each(["additional_tools", "tool_search_output", "top-level"])(
+  "native %s hosted search requests sources even beside a required client tool",
+  (type) => {
+    const caller = { type: "function", name: "weather", parameters: {} }
+    const hosted = { type: "web_search_preview" }
+    const source = {
+      tools: type === "top-level" ? [caller, hosted] : [caller],
+      input: type === "top-level" ? [] : [{ type, tools: [hosted] }],
+      tool_choice: "required",
+      include: ["reasoning.encrypted_content"],
+    }
+    runWithWebTools(source, () => {
+      const result = prepareManagedWebTools(source, "responses", {
+        nativeResponses: true,
+      })
+      expect(result.payload).toEqual({
+        ...source,
+        include: [
+          "reasoning.encrypted_content",
+          "web_search_call.action.sources",
+        ],
+      })
+      expect(source.include).toEqual(["reasoning.encrypted_content"])
+      expect(result.managed.size).toBe(0)
+    })
+  },
+)
+
 test("required discovered client tools cannot be fulfilled by default web search", () => {
   const source = {
     input: [

@@ -28,6 +28,11 @@ function sourceFor(sources: Sources, item: RecordValue): Source | undefined {
   if (!source) {
     const parsed = URL.parse(url)
     if (!parsed || parsed.username || parsed.password) return undefined
+    if (
+      /(?:^|\.)bing\.com$/iu.test(parsed.hostname)
+      && /^\/search\/?$/iu.test(parsed.pathname)
+    )
+      return undefined
     source = {
       url,
       site: parsed.hostname,
@@ -37,11 +42,25 @@ function sourceFor(sources: Sources, item: RecordValue): Source | undefined {
     sources.set(url, source)
   }
   source.title ??= string(item.title) ?? string(item.name)
-  for (const value of [item.description, item.snippet, item.content]) {
-    const description = string(value)
-    if (description) source.descriptions.add(description)
-  }
+  collectDescriptions(source, [item.description, item.snippet, item.content])
+  if (Array.isArray(item.snippets)) collectDescriptions(source, item.snippets)
   return source
+}
+
+function collectDescriptions(source: Source, values: Array<unknown>): void {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim())
+      source.descriptions.add(value)
+  }
+}
+
+function addMarkdownSources(sources: Sources, text: string): void {
+  for (const match of text.matchAll(
+    /(?<!!)\[([^\n[\]]+)\]\((https?:\/\/(?:[^\s()<>]|\([^\s()<>]*\))+)\)/giu,
+  )) {
+    const [, title, url] = match
+    sourceFor(sources, { title, url })
+  }
 }
 
 function addResults(sources: Sources, value: unknown): boolean {
@@ -86,20 +105,23 @@ function addCitations(
   let context = ""
   for (const marker of markers) {
     const source = sourceFor(sources, marker.citation)
-    if (!source || marker.end > value.length || marker.end <= marker.start)
-      continue
+    if (marker.end > value.length || marker.end <= marker.start) continue
     const cited = value.slice(marker.start, marker.end)
     const isMarker = cited.startsWith("⟦") || cited.startsWith("【")
     // Adjacent markers cite the same passage. Flat Responses annotations
     // can instead point straight at the cited words.
     const passage = isMarker ? value.slice(end, marker.start) : cited
     context = passage.trim() || context
-    if (context) source.context.add(context)
+    if (context) source?.context.add(context)
     end = Math.max(end, marker.end)
   }
 }
 
 function collectStructured(sources: Sources, data: RecordValue): void {
+  if (Array.isArray(data.search_result_groups)) {
+    for (const group of data.search_result_groups)
+      if (isRecord(group)) addResults(sources, group.items)
+  }
   addResults(sources, data.results)
   addResults(sources, data.sources)
   addResults(sources, data.citableSources)
@@ -126,7 +148,11 @@ function collectOutput(
   const text = isRecord(output.text) ? output.text : output
   const value = typeof text.value === "string" ? text.value : output.text
   if (typeof value !== "string")
-    return Array.isArray(output.results) || Array.isArray(output.sources)
+    return (
+      Array.isArray(output.results)
+      || Array.isArray(output.sources)
+      || Array.isArray(output.search_result_groups)
+    )
   if (
     output.type !== "output_text"
     && !("value" in text)
@@ -136,6 +162,7 @@ function collectOutput(
   addCitations(sources, value, text.annotations)
   if (text !== output && text.annotations !== output.annotations)
     addCitations(sources, value, output.annotations)
+  addMarkdownSources(sources, value)
   if (value.trim()) summaries.add(value.trim())
   return true
 }
@@ -168,6 +195,7 @@ function collectBlock(
   if (addResults(sources, parsed)) return undefined
   if (isRecord(parsed) && collectOutput(sources, parsed, summaries))
     return undefined
+  addMarkdownSources(sources, block.text)
   return block.text
 }
 
@@ -196,13 +224,8 @@ export function parseMcpSearchResult(result: unknown): WebSearchResult {
     const text = collectBlock(sources, block, summaries)
     if (text) parts.push(text)
   }
-  if (sources.size === 0) {
-    // A recognized, uncited generated answer isn't search evidence. Some
-    // servers supply Markdown links in the text instead of annotations.
-    for (const summary of summaries)
-      if (/https?:\/\//iu.test(summary)) parts.push(summary)
+  if (sources.size === 0)
     return { text: parts.join("\n\n") || "No search results found." }
-  }
   const entries = [...sources.values()]
   for (const summary of summaries) parts.push(`Copilot summary:\n${summary}`)
   return {

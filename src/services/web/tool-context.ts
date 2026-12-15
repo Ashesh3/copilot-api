@@ -614,25 +614,35 @@ function gatewaySearchMode(
   }
 }
 
-/** Native search returns every consulted URL only when this field is requested. */
-function includeHostedSources(
-  payload: PreparedManagedWebTools["payload"],
-  options: WebPreparationOptions,
-): void {
-  if (!options.nativeResponses || options.gatewaySearch) return
-  if (!payload.tools?.some((tool) => isHostedSearch(tool))) return
-  const include = (payload.include ??= [])
-  if (
-    Array.isArray(include)
-    && !include.includes("web_search_call.action.sources")
-  )
-    include.push("web_search_call.action.sources")
-}
-
 export function prepareManagedWebTools(
   source: Record<string, unknown>,
   protocol: WebProtocol,
   options: WebPreparationOptions = {},
+): PreparedManagedWebTools {
+  const prepared = prepareDeclarations(source, protocol, options)
+  // The final declarations, including nested and passthrough ones, determine
+  // whether GitHub can run a native search that needs the sources include.
+  if (
+    !options.nativeResponses
+    || options.gatewaySearch
+    || options.disabled
+    || !usesHostedSearch(prepared.payload, protocol)
+  )
+    return prepared
+  const include = prepared.payload.include ?? []
+  const field = "web_search_call.action.sources"
+  if (Array.isArray(include) && !include.includes(field))
+    prepared.payload = {
+      ...prepared.payload,
+      include: [...(include as Array<unknown>), field],
+    }
+  return prepared
+}
+
+function prepareDeclarations(
+  source: Record<string, unknown>,
+  protocol: WebProtocol,
+  options: WebPreparationOptions,
 ): PreparedManagedWebTools {
   const active = context.getStore()
   const managed = new Map<string, ManagedWebTool>()
@@ -679,7 +689,6 @@ export function prepareManagedWebTools(
   declarations.declareNested(payload)
   if (defaultsAllowed)
     payload.tools.push(...declarations.defaults(hostedDefault))
-  includeHostedSources(payload, options)
   if (payload.tool_choice !== undefined)
     payload.tool_choice = declarations.toolChoice(payload.tool_choice)
   return {

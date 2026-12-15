@@ -6,6 +6,84 @@ function textBlock(payload: unknown) {
   return { type: "text", text: JSON.stringify(payload) }
 }
 
+test("keeps all snippets in Copilot's grouped results in rank order without the raw envelope", () => {
+  const url = "https://a.test/release?lang=en"
+  const grouped = {
+    search_result_groups: [
+      {
+        search_result_type: "webResults",
+        items: [
+          {
+            title: "Release",
+            url,
+            snippets: ["First excerpt", "Another excerpt\nwith a line break."],
+          },
+          {
+            title: "Details",
+            url: "https://b.test/guide",
+            snippets: ["Details excerpt"],
+          },
+        ],
+      },
+      {
+        search_result_type: "news",
+        items: [{ url, snippets: ["First excerpt", "Yet another excerpt"] }],
+      },
+    ],
+    cached: false,
+  }
+  const result = parseMcpSearchResult({ content: [textBlock(grouped)] })
+  expect(result.sources).toEqual([
+    { type: "url", url },
+    { type: "url", url: "https://b.test/guide" },
+  ])
+  expect(result.text).toBe(
+    `Web search results:\n\n1. Release\nSite: a.test\nURL: ${url}\nDescription: First excerpt\nDescription: Another excerpt\nwith a line break.\nDescription: Yet another excerpt\n\n2. Details\nSite: b.test\nURL: https://b.test/guide\nDescription: Details excerpt`,
+  )
+  expect(parseMcpSearchResult({ structuredContent: grouped })).toEqual(result)
+  expect(
+    parseMcpSearchResult({
+      content: [textBlock({ search_result_groups: [] })],
+    }),
+  ).toEqual({ text: "No search results found." })
+})
+
+test("extracts validated Markdown citations from both plain text and generated summaries", () => {
+  const url = "https://a.test/one_(two)?x=1#heading"
+  const text = `See [Source](${url}) [Search](https://www.bing.com/search?q=other)`
+  for (const block of [
+    { type: "text", text },
+    textBlock({ type: "output_text", text }),
+  ])
+    expect(parseMcpSearchResult({ content: [block] }).sources).toEqual([
+      { type: "url", url },
+    ])
+  for (const value of [
+    "A bare https://test.example URL",
+    "[Search](https://bing.com/search?q=other)",
+  ])
+    expect(
+      parseMcpSearchResult({
+        content: [textBlock({ type: "output_text", text: value })],
+      }),
+    ).toEqual({ text: "No search results found." })
+})
+
+test("a discarded citation still delimits the following source's context", () => {
+  const value = "First ⟦1⟧ Second ⟦2⟧"
+  const annotations = ["javascript:ignored", "https://second.test"].map(
+    (url, i) => {
+      const start = value.indexOf(`⟦${i + 1}⟧`)
+      return { start_index: start, end_index: start + 3, url_citation: { url } }
+    },
+  )
+  const result = parseMcpSearchResult({
+    content: [textBlock({ type: "output_text", text: { value, annotations } })],
+  })
+  expect(result.text).toContain("Cited context (Copilot summary): Second")
+  expect(result.text).not.toContain("Cited context (Copilot summary): First")
+})
+
 test("orders nested citations by UTF-16 marker, shares adjacent context and groups repeated exact URLs", () => {
   const value = "𐐀 One ⟦1⟧⟦2⟧ Two ⟦3⟧ Unmarked tail."
   const first = "https://docs.example/a?b=1#c"

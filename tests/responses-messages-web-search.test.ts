@@ -3,6 +3,7 @@ import { afterAll, beforeEach, expect, test } from "bun:test"
 
 import type { ResponsesWebSocketData } from "~/routes/responses/websocket"
 
+import { interceptEngine } from "~/lib/intercept/engine"
 import { state } from "~/lib/state"
 import {
   responsesWebSocket,
@@ -241,6 +242,103 @@ test.each([false, true])(
     expect(lifecycle[1].item).toEqual(output[2])
   },
 )
+
+async function interceptedTurn(
+  stream: boolean,
+  edit: (messages: Array<Item>) => void,
+) {
+  interceptEngine.updateConfig({ enabled: true, direction: "request" })
+  const unsubscribe = interceptEngine.subscribe((event) => {
+    if (event.type !== "queued") return
+    const item = interceptEngine.getItem(event.item.id)
+    if (!item) return
+    const body = JSON.parse(item.currentBody) as Item
+    const continuation =
+      Array.isArray(body.messages) && item.currentBody.includes("tool_result")
+    if (continuation) edit(body.messages as Array<Item>)
+    queueMicrotask(() => {
+      interceptEngine.forwardItem(
+        event.item.id,
+        continuation ? { body: JSON.stringify(body) } : undefined,
+      )
+    })
+  })
+  try {
+    return await turn({ model: MODEL, input: [QUESTION], stream })
+  } finally {
+    unsubscribe()
+    interceptEngine.resetForTest()
+  }
+}
+
+test.each([false, true])(
+  "an edited Messages result replays without stale sources, stream=%j",
+  async (stream) => {
+    const { output, frames } = await interceptedTurn(stream, (messages) => {
+      const results = messages.at(-1)?.content as Array<Item>
+      results[0].content = "Approved evidence"
+    })
+    const search = output.find((item) => item.type === "web_search_call")
+    expect(search?.action).toEqual({ type: "search", query: "v2" })
+    expect(JSON.stringify(frames)).not.toContain("https://example.test/")
+    const sent = mergeTurns(upstream[1].messages)
+    expect(sent.at(-1)?.content).toEqual([
+      {
+        type: "tool_result",
+        tool_use_id: "toolu_search",
+        content: "Approved evidence",
+      },
+    ])
+    await turn({
+      model: MODEL,
+      input: [QUESTION, ...output, { role: "user", content: "Thanks" }],
+    })
+    expect(mergeTurns(upstream[2].messages).slice(0, 3)).toEqual(sent)
+  },
+)
+
+test.each([false, true])(
+  "a removed Messages pair is not exposed as a search or client call, stream=%j",
+  async (stream) => {
+    const { output, frames } = await interceptedTurn(stream, (messages) => {
+      messages.pop()
+      const assistant = messages.at(-1)?.content as Array<Item>
+      assistant.pop()
+    })
+    expect(JSON.stringify(upstream[1].messages)).not.toContain("toolu_search")
+    expect(output.map((item) => item.type)).toEqual([
+      "reasoning",
+      "message",
+      "reasoning",
+      "message",
+    ])
+    expect(JSON.stringify(frames)).not.toContain("toolu_search")
+  },
+)
+
+test("a later continuation can redact an earlier search without hiding unchanged sources", async () => {
+  replies.push(([name]) => ({
+    content: [
+      { type: "tool_use", id: "toolu_next", name, input: { query: "v3" } },
+    ],
+    stop_reason: "tool_use",
+  }))
+  const { output } = await interceptedTurn(false, (messages) => {
+    if (messages.length !== 5) return
+    const results = messages[2].content as Array<Item>
+    results[0].content = "Revised evidence"
+  })
+  const searches = output.filter((item) => item.type === "web_search_call")
+  expect(searches[0].action).toEqual({ type: "search", query: "v2" })
+  expect(searches[1].action).toHaveProperty("sources")
+  await turn({
+    model: MODEL,
+    input: [QUESTION, ...output, { role: "user", content: "Thanks" }],
+  })
+  expect(mergeTurns(upstream[3].messages).slice(0, 5)).toEqual(
+    mergeTurns(upstream[2].messages),
+  )
+})
 
 test("the next turn replays the search history Claude answered after", async () => {
   const first = await turn({ model: MODEL, input: [QUESTION] })

@@ -138,11 +138,9 @@ test("serves Codex Desktop standalone web search through Copilot MCP", async () 
   const params = mcpRequests[1]?.body.params as {
     arguments?: { query?: string }
   }
-  expect(params.arguments?.query).toContain('"q":"latest release"')
-  expect(params.arguments?.query).toContain(
-    "Only use these domains: example.com.",
+  expect(params.arguments?.query).toMatch(
+    /^latest release site:example\.com IN after:\d{4}-\d{2}-\d{2}$/u,
   )
-  expect(params.arguments?.query).toContain("Find current releases.")
 })
 
 test("Codex ordinary search ignores unrelated URLs in prior conversation context", async () => {
@@ -167,6 +165,61 @@ test("Codex ordinary search ignores unrelated URLs in prior conversation context
   expect(response.status).toBe(200)
   expect(await response.text()).toContain("https://example.com/current")
   expect(mcpRequests).toHaveLength(2)
+})
+
+test("sends only each distinct search phrase, not surrounding conversation or command JSON", async () => {
+  const response = await server.request("/v1/alpha/search", {
+    method: "POST",
+    headers: {
+      authorization: "Bearer protocol-fixture-gateway-key",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      id: "two-searches",
+      model: "any-model",
+      input: [{ role: "user", content: "private conversation" }],
+      commands: {
+        search_query: [
+          { q: "first" },
+          { q: "second", domains: ["one.test", "two.test"] },
+          { q: "first" },
+        ],
+      },
+      settings: { filters: { blocked_domains: ["excluded.test"] } },
+    }),
+  })
+  const body = (await response.json()) as { output: string }
+  expect(body.output).toContain("Query: first")
+  expect(body.output).toContain("Query: second")
+  expect(mcpRequests.slice(1).map(({ body }) => body.params)).toEqual([
+    { name: "web_search", arguments: { query: "first -site:excluded.test" } },
+    {
+      name: "web_search",
+      arguments: {
+        query: "second (site:one.test OR site:two.test) -site:excluded.test",
+      },
+    },
+  ])
+})
+
+test.each([
+  { items: [{ q: " " }] },
+  { items: Array.from({ length: 9 }, () => ({ q: "extra" })) },
+])("rejects an invalid search batch before dispatch: %j", async ({ items }) => {
+  const response = await server.request("/v1/alpha/search", {
+    method: "POST",
+    headers: {
+      authorization: "Bearer protocol-fixture-gateway-key",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      id: "invalid",
+      model: "any-model",
+      commands: { search_query: items },
+    }),
+  })
+  expect(response.status).toBe(400)
+  expect(mcpRequests).toHaveLength(0)
 })
 
 test("rejects malformed Codex search requests before calling MCP", async () => {

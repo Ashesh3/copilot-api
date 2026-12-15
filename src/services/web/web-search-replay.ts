@@ -7,6 +7,7 @@ import type { ResponseOutputWebSearchCall } from "~/services/copilot/create-resp
 import { unreplayableEditError } from "~/lib/intercept/items"
 
 import type { ManagedToolResult } from "./tool-executor"
+import type { ManagedWebRound } from "./tool-loop"
 import type { CompletedWebCall } from "./tool-output"
 
 import { requestedWebPages } from "./page-urls"
@@ -345,6 +346,59 @@ export function withRoundEnd(
   const replay = readManagedWebSearchReplay(call.encrypted_content)
   const state = replay && after > 0 && encodeReplay({ ...replay, after })
   return state ? { ...call, encrypted_content: state } : call
+}
+
+/**
+ * Reconcile managed pairs against the final approved Messages history. Drop
+ * a removed call from the assistant content too, or the bridge would expose
+ * it as a client function call. The bridge numbers only the surviving pairs.
+ */
+export function approvedMessagesRounds(
+  rounds: ReadonlyArray<ManagedWebRound>,
+  messages: unknown,
+): Array<ManagedWebRound> {
+  const calls = new Map<string, AnthropicToolUseBlock>()
+  const results = new Map<string, JsonRecord>()
+  for (const message of records(messages)) {
+    for (const block of records(message.content)) {
+      if (message.role === "assistant" && isReplayToolUse(block))
+        calls.set(block.id, block)
+      if (
+        message.role === "user"
+        && block.type === "tool_result"
+        && typeof block.tool_use_id === "string"
+      )
+        results.set(block.tool_use_id, block)
+    }
+  }
+  return rounds.map(({ response, completed }) => {
+    const approved: Array<CompletedWebCall> = []
+    const content: Array<JsonRecord> = []
+    for (const block of records(response.content)) {
+      const done =
+        block.type === "tool_use" ?
+          completed.find(({ call }) => call.id === block.id)
+        : undefined
+      if (!done) {
+        content.push(block)
+        continue
+      }
+      const sent = calls.get(done.call.id)
+      const result = results.get(done.call.id)
+      if (!sent || typeof result?.content !== "string") continue
+      const text = result.content
+      const isError = result.is_error === true
+      approved.push({
+        call: { id: sent.id, name: sent.name, input: sent.input },
+        result:
+          text === done.result.text && isError === done.result.isError ?
+            done.result
+          : { text, isError },
+      })
+      content.push(sent)
+    }
+    return { response: { ...response, content }, completed: approved }
+  })
 }
 
 /** The `input` items of a sent Responses body, or undefined when unknown. */
