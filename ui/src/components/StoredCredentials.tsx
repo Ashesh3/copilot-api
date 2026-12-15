@@ -2,15 +2,23 @@ import { Badge } from "@astryxdesign/core/Badge"
 import { Banner } from "@astryxdesign/core/Banner"
 import { Button } from "@astryxdesign/core/Button"
 import { Card } from "@astryxdesign/core/Card"
+import { Selector } from "@astryxdesign/core/Selector"
 import { HStack, VStack } from "@astryxdesign/core/Stack"
 import { Heading, Text } from "@astryxdesign/core/Text"
 import { TextInput } from "@astryxdesign/core/TextInput"
 import { useState } from "react"
 
+import {
+  GEMINI_TRANSCRIPTION_MODEL,
+  GROQ_TRANSCRIPTION_MODELS,
+  TRANSCRIPTION_PROVIDERS,
+  type TranscriptionProvider,
+} from "../../../src/lib/transcription-models"
 import { Trash2Icon } from "../icons"
 import { api, get } from "../lib/api"
 import { generateGatewayKey } from "../lib/gateway-creation"
 import { useToast } from "../lib/toast"
+import { transcriptionProviderNames } from "../lib/types"
 import { useAsyncData } from "../lib/usePolling"
 import { ConfirmButton } from "./common"
 import { SecretInput } from "./SecretInput"
@@ -23,33 +31,67 @@ interface Credential {
   revokedAt: number | null
   maskedValue: string
 }
-interface GroqStatus {
+interface KeyStatus {
   apiKeyConfigured: boolean
   maskedValue: string | null
+}
+interface TranscriptionSettings {
+  provider: TranscriptionProvider
+  groqModel: string
+  groq: KeyStatus
+  gemini: KeyStatus
   revision: number
 }
+const providers = TRANSCRIPTION_PROVIDERS.map((value) => ({
+  value,
+  label: transcriptionProviderNames[value],
+}))
+const groqModels = GROQ_TRANSCRIPTION_MODELS.map((value) => ({
+  value,
+  label: value,
+}))
+const geminiModels = [
+  { value: GEMINI_TRANSCRIPTION_MODEL, label: GEMINI_TRANSCRIPTION_MODEL },
+]
 const root = "/dashboard/api/credentials"
 const load = async () => {
-  const [gateway, groq] = await Promise.all([
+  const [gateway, transcription] = await Promise.all([
     get<{ credentials: Array<Credential>; revision: number }>(
       `${root}/gateway`,
     ),
-    get<GroqStatus>(`${root}/groq`),
+    get<TranscriptionSettings>(`${root}/transcription`),
   ])
   return {
     credentials: gateway.credentials,
     revision: gateway.revision,
-    groq,
+    transcription,
   }
 }
-export function StoredCredentials() {
-  const { data, error, reload } = useAsyncData(load, [])
+export function StoredCredentials({ onSaved }: { onSaved: () => void }) {
+  const { data, error, loading, reload } = useAsyncData(load, [])
   const toast = useToast()
   const [label, setLabel] = useState("")
   const [credential, setCredential] = useState("")
   const [revealGeneration, setRevealGeneration] = useState(0)
-  const [groq, setGroq] = useState("")
   const [busy, setBusy] = useState(false)
+  const [draft, setDraft] = useState<{
+    provider: TranscriptionProvider
+    apiKey: string
+  }>()
+  const [groqModel, setGroqModel] = useState<string>()
+  const saved = data?.transcription
+  const provider = draft?.provider ?? saved?.provider ?? "groq"
+  const providerName = transcriptionProviderNames[provider]
+  const key = saved?.[provider]
+  const apiKey = draft?.apiKey ?? ""
+  const model =
+    provider === "gemini" ?
+      GEMINI_TRANSCRIPTION_MODEL
+    : (groqModel ?? saved?.groqModel ?? GROQ_TRANSCRIPTION_MODELS[0])
+  const changed =
+    provider !== saved?.provider
+    || (provider === "groq" && model !== saved.groqModel)
+    || Boolean(apiKey.trim())
   async function run(work: () => Promise<void>) {
     setBusy(true)
     try {
@@ -179,36 +221,57 @@ export function StoredCredentials() {
         <VStack gap={3}>
           <Heading level={3}>Speech transcription</Heading>
           <Text type="supporting" color="secondary">
-            {data?.groq.apiKeyConfigured ?
-              "Reveal or copy the current key below. Enter a replacement only when you want to change it."
-            : "Add a Groq API key to enable transcription."}
+            Choose where to send audio for transcription. Switching providers
+            keeps both saved keys and your Groq model.
           </Text>
-          {data?.groq.maskedValue ?
+          <Selector
+            label="Transcription provider"
+            options={providers}
+            value={provider}
+            onChange={(value) =>
+              setDraft({ provider: value as TranscriptionProvider, apiKey: "" })
+            }
+            isDisabled={busy || loading || !saved}
+            width="100%"
+          />
+          <Selector
+            label="Transcription model"
+            options={provider === "groq" ? groqModels : geminiModels}
+            value={model}
+            onChange={setGroqModel}
+            isDisabled={busy || loading || !saved || provider === "gemini"}
+            width="100%"
+          />
+          {saved && key?.maskedValue ?
             <SecretValue
-              key={`groq:${data.groq.revision}:${revealGeneration}`}
-              label="Current Groq key"
-              maskedValue={data.groq.maskedValue}
-              revealPath={`${root}/groq/reveal`}
+              key={`${provider}:${saved.revision}:${revealGeneration}`}
+              label={`Current ${providerName} key`}
+              maskedValue={key.maskedValue}
+              revealPath={`${root}/${provider}/reveal`}
               actions={
                 <ConfirmButton
-                  label="Remove Groq key"
+                  label={`Remove ${providerName} key`}
                   isIconOnly
                   icon={<Trash2Icon />}
                   size="sm"
-                  isDisabled={busy}
-                  confirmTitle="Remove Groq key"
-                  confirmDescription="Speech transcription will be unavailable until a new key is saved."
+                  isDisabled={busy || loading}
+                  confirmTitle={`Remove ${providerName} key`}
+                  confirmDescription={
+                    provider === saved.provider ?
+                      "Transcription will stop until you save a new key or switch providers."
+                    : `You will need a new key to use ${providerName} for transcription.`
+                  }
                   onConfirm={() =>
                     run(async () => {
                       await api(
                         "PUT",
-                        `${root}/groq`,
+                        `${root}/${provider}`,
                         { clearApiKey: true },
-                        {
-                          expectedRevision: data.groq.revision,
-                        },
+                        { expectedRevision: saved.revision },
                       )
-                      toast.success("Groq key removed")
+                      setDraft({ provider, apiKey: "" })
+                      toast.success(`${providerName} key removed`)
+                      onSaved()
                     })
                   }
                 />
@@ -216,32 +279,45 @@ export function StoredCredentials() {
             />
           : null}
           <SecretInput
+            key={provider}
             label={
-              data?.groq.apiKeyConfigured ?
-                "Replacement Groq API key"
-              : "Groq API key"
+              key?.apiKeyConfigured ?
+                `Replacement ${providerName} API key`
+              : `${providerName} API key`
             }
-            value={groq}
-            onChange={setGroq}
-            isDisabled={busy}
+            value={apiKey}
+            onChange={(value) => setDraft({ provider, apiKey: value })}
+            isDisabled={busy || loading || !saved}
+            isRequired={!key?.apiKeyConfigured}
+            placeholder={
+              key?.apiKeyConfigured ?
+                "Leave blank to keep the saved key"
+              : undefined
+            }
           />
           <HStack gap={2} wrap="wrap">
             <Button
-              label="Save Groq key"
+              label="Save transcription settings"
               variant="secondary"
-              isDisabled={busy || !groq.trim()}
+              isDisabled={
+                busy
+                || loading
+                || !saved
+                || !changed
+                || (!key?.apiKeyConfigured && !apiKey.trim())
+              }
               onClick={() =>
                 void run(async () => {
                   await api(
                     "PUT",
-                    `${root}/groq`,
-                    { apiKey: groq },
-                    {
-                      expectedRevision: data?.groq.revision,
-                    },
+                    `${root}/transcription`,
+                    { provider, model, apiKey: apiKey.trim() || undefined },
+                    { expectedRevision: saved?.revision },
                   )
-                  setGroq("")
-                  toast.success("Groq key saved")
+                  setDraft(undefined)
+                  setGroqModel(undefined)
+                  toast.success("Transcription settings saved")
+                  onSaved()
                 })
               }
             />

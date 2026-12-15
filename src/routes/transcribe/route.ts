@@ -2,7 +2,12 @@ import consola from "consola"
 import { Hono } from "hono"
 
 import { authorizeCodexDesktopTranscriptionRequest } from "~/lib/codex-desktop-auth"
-import { transcribe } from "~/routes/voice/groq-stt"
+import { setRequestContext } from "~/lib/request-logger"
+import {
+  transcribe,
+  TranscriptionError,
+  transcriptionTarget,
+} from "~/routes/voice/transcription"
 
 export const transcribeRoutes = new Hono()
 
@@ -52,8 +57,7 @@ transcribeRoutes.post("/", async (c) => {
   let formData: FormData
   try {
     formData = await c.req.formData()
-  } catch (error) {
-    consola.error("[transcribe] Failed to parse multipart body", error)
+  } catch {
     return c.json({ error: "Invalid multipart body" }, 400)
   }
 
@@ -68,24 +72,31 @@ transcribeRoutes.post("/", async (c) => {
       languageRaw.trim()
     : undefined
 
-  const bytes = new Uint8Array(await file.arrayBuffer())
-  const contentType = file.type || "audio/webm"
-  const filename = "name" in file && file.name ? file.name : "codex.webm"
-
   try {
-    const result = await transcribe(bytes, language, {
-      contentType,
-      filename,
+    const target = transcriptionTarget()
+    setRequestContext(c, { provider: target.provider, model: target.model })
+    const audio =
+      file.type || file.name.includes(".") ?
+        file
+      : new File([file], "codex.webm", { type: "audio/webm" })
+    const result = await transcribe(audio, {
+      target,
+      language,
       signal: c.req.raw.signal,
     })
-    consola.info(
-      `[transcribe] ${clientIp} → ${bytes.length}B ${contentType} → "${result.text}"`,
-    )
     return c.json({ text: result.text })
   } catch (error) {
-    const message =
-      error instanceof Error ? error.message : "Transcription failed"
-    consola.error("[transcribe]", message)
-    return c.json({ error: message }, 502)
+    if (
+      c.req.raw.signal.aborted
+      || (error instanceof Error && error.name === "AbortError")
+    )
+      return new Response(null, { status: 499 })
+    if (error instanceof TranscriptionError) {
+      return c.json(
+        { error: error.message },
+        error.category === "input" ? 400 : 502,
+      )
+    }
+    return c.json({ error: "Transcription failed" }, 502)
   }
 })

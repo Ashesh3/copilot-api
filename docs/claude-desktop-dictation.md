@@ -22,11 +22,10 @@ digests. Follow the normal
 database-backup procedure before upgrading. Existing CLI OAuth clients retain
 their existing token and refresh behavior.
 
-Configure the stored Groq credential in the dashboard's credential settings;
-preserve the existing credential if transcription already works. `groqModel`
-continues to select the transcription model. Normal startup does not import
-`GROQ_API_KEY` from the environment. Never enter a Groq key into the Desktop
-sign-in page: that page takes a Copilot API gateway or inference key.
+Choose Groq Whisper or Google Gemini Transcribe 1 in the dashboard under
+**Settings → Speech transcription** and save the provider key there. Existing
+Groq configurations continue to work. Desktop sign-in takes a Copilot API
+gateway or inference key, never a transcription provider key.
 
 The new paths are available under the root and `/v1` prefixes:
 
@@ -113,12 +112,12 @@ are committed with `TranscriptEndpoint`; the trailing phrase remains replaceable
 with `TranscriptInterim`. This prevents ordinary continuous speech from reaching
 Desktop's one-minute timer without transcript progress.
 
-Periodic requests use Groq's segment timestamps to retain the unresolved phrase
+Periodic requests use Groq segment or Gemini word timestamps to retain the unresolved phrase
 rather than guess which repeated words to delete. If segment metadata cannot be
 used safely, the gateway retains the whole uncommitted audio window. That
 fallback can increase provider work. There are more transcription requests than
 the previous single-request implementation, including retained context; existing
-Groq pricing and upstream limits still apply. Silence produces no placeholder
+provider pricing and upstream limits still apply. Silence produces no placeholder
 words, and retained-context-only repeats are not replayed to simulate activity.
 Matching words with timestamps in fresh audio still count as speech. An empty
 recognition keeps the client's last provisional words; Desktop's protocol does
@@ -149,7 +148,7 @@ provider's base language code, such as `en`.
   device-code expiry, and whether the approving key is active. The native gateway
   flow is different from the existing CLI `/v1/oauth/token` flow.
 - **Recording opens but text is absent:** check ticket/Upgrade forwarding, the
-  Groq configuration, and response latency against the native Stop drain window.
+  selected provider's key and model, and latency against the native Stop drain window.
   Verification codes, credentials, tickets, audio, and transcript content are
   excluded from the new integration's ordinary diagnostics. Failures log only a
   safe category and, for provider HTTP errors, the status code.

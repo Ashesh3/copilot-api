@@ -15,6 +15,11 @@ import {
   createProvidersRepository,
 } from "~/lib/storage/providers-repository"
 import { getStorageRuntime } from "~/lib/storage/runtime"
+import {
+  saveTranscriptionSettings,
+  transcriptionSettings,
+} from "~/lib/storage/transcription-repository"
+import { TRANSCRIPTION_PROVIDERS } from "~/lib/transcription-models"
 
 async function body(c: Context): Promise<Record<string, unknown>> {
   const value: unknown = await c.req.json()
@@ -46,8 +51,10 @@ async function mutation(c: Context, kind: string, input: unknown) {
   return result
 }
 
-async function groqStatus() {
-  return createProvidersRepository(getStorageRuntime().storage).groqStatus()
+async function transcriptionStatus() {
+  const { snapshot } = getStorageRuntime()
+  await snapshot.refreshIfChanged()
+  return transcriptionSettings(snapshot.get())
 }
 
 function handleError(error: Error, c: Context) {
@@ -133,35 +140,51 @@ export function createDashboardCredentialRoutes(): Hono {
     ).remove(id, context)
     return c.json({ ...result.value, revision: result.revision })
   })
-  routes.get("/groq", async (c) => c.json(await groqStatus()))
-  routes.post("/groq/reveal", async (c) => {
-    const result = await createProvidersRepository(
-      getStorageRuntime().storage,
-    ).revealGroq()
-    if (!result)
-      throw new StorageNotFoundError("Groq credential does not exist")
-    return c.json(result)
-  })
-  routes.put("/groq", async (c) => {
+  routes.get("/transcription", async (c) => c.json(await transcriptionStatus()))
+  routes.put("/transcription", async (c) => {
     const input = await body(c)
-    if (
-      (input.apiKey !== undefined && typeof input.apiKey !== "string")
-      || (input.clearApiKey !== undefined
-        && typeof input.clearApiKey !== "boolean")
+    await saveTranscriptionSettings(
+      getStorageRuntime().storage,
+      input,
+      await mutation(c, "transcription.update", input),
     )
-      throw new TypeError("Invalid Groq credential input")
-    const value = {
-      apiKey: input.apiKey,
-      clearApiKey: input.clearApiKey,
-    }
-    const runtime = getStorageRuntime()
-    await createProvidersRepository(runtime.storage).setGroqSecret(
-      value,
-      await mutation(c, "groq.update", value),
-    )
-    await runtime.snapshot.refreshIfChanged()
-    return c.json(await groqStatus())
+    return c.json(await transcriptionStatus())
   })
+  for (const provider of TRANSCRIPTION_PROVIDERS) {
+    const path = `/${provider}`
+    routes.get(path, async (c) => {
+      const repository = createProvidersRepository(getStorageRuntime().storage)
+      return c.json(await repository.transcriptionKeyStatus(provider))
+    })
+    routes.post(`${path}/reveal`, async (c) => {
+      const result = await createProvidersRepository(
+        getStorageRuntime().storage,
+      ).revealTranscriptionKey(provider)
+      if (!result)
+        throw new StorageNotFoundError(
+          "Transcription credential does not exist",
+        )
+      return c.json(result)
+    })
+    routes.put(path, async (c) => {
+      const { apiKey, clearApiKey } = await body(c)
+      if (
+        (apiKey !== undefined && typeof apiKey !== "string")
+        || (clearApiKey !== undefined && typeof clearApiKey !== "boolean")
+      )
+        throw new TypeError("Invalid transcription credential input")
+      const value = { apiKey, clearApiKey }
+      const runtime = getStorageRuntime()
+      const repository = createProvidersRepository(runtime.storage)
+      const save =
+        provider === "groq" ?
+          repository.setGroqSecret
+        : repository.setGeminiSecret
+      await save(value, await mutation(c, `${provider}.update`, value))
+      await runtime.snapshot.refreshIfChanged()
+      return c.json(await repository.transcriptionKeyStatus(provider))
+    })
+  }
   return routes
 }
 

@@ -5,8 +5,8 @@ import { resolveProtectedCredential } from "~/lib/protected-credential"
 import { withRequestSnapshot } from "~/lib/storage/request-snapshot"
 import { admitWebSocketTurn } from "~/lib/storage/websocket-admission"
 
-import { transcribe } from "./groq-stt"
 import { pcmToWav } from "./pcm-to-wav"
+import { transcribe, TranscriptionError } from "./transcription"
 
 export interface VoiceSession {
   authenticationRequest?: Request
@@ -133,7 +133,8 @@ async function finalizeAudio(
       return
     }
     const execute = () =>
-      transcribe(wav, session.language, {
+      transcribe(wav, {
+        language: session.language,
         signal: session.transcriptionAbort?.signal,
       })
     const result =
@@ -149,7 +150,9 @@ async function finalizeAudio(
   } catch (error) {
     if (isSessionReleased(session)) return
     const message =
-      error instanceof Error ? error.message : "Transcription failed"
+      error instanceof TranscriptionError ?
+        error.message
+      : "Transcription failed"
     consola.error("[voice]", message)
     ws.send(
       JSON.stringify({

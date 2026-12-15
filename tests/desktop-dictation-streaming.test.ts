@@ -57,11 +57,15 @@ beforeEach(async () => {
   globalThis.fetch = Object.assign(
     (input: string | URL | Request, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input)
-      if (url === "https://api.groq.com/openai/v1/audio/transcriptions") {
+      if (
+        url === "https://api.groq.com/openai/v1/audio/transcriptions"
+        || url
+          === "https://generativelanguage.googleapis.com/v1beta/models/gemini-transcribe-1:generateContent"
+      ) {
         requests.push(init ?? {})
         return Promise.resolve(provider(init ?? {}))
       }
-      return originalFetch(input, init)
+      throw new Error("Unexpected outbound request in dictation fixture")
     },
     { preconnect: originalFetch.preconnect },
   )
@@ -95,7 +99,7 @@ afterEach(async () => {
   await fixture.close()
 })
 
-async function connect(): Promise<Client> {
+async function connect(language = "en"): Promise<Client> {
   const response = await desktopDictationRoutes.request(
     `${server.url.origin}/user/dictation/ticket`,
     { method: "POST", headers: { authorization: `Bearer ${key}` } },
@@ -103,7 +107,7 @@ async function connect(): Promise<Client> {
   expect(response.status).toBe(200)
   const { ticket } = (await response.json()) as { ticket: string }
   const socket = new WebSocket(
-    `${server.url.origin.replace("http:", "ws:")}/user/dictation/stream?encoding=linear16&sample_rate=16000&channels=1&language=en`,
+    `${server.url.origin.replace("http:", "ws:")}/user/dictation/stream?encoding=linear16&sample_rate=16000&channels=1&language=${language}`,
     ["claude.dictation.v1", `ticket.${ticket}`],
   )
   const frames: Array<Frame> = []
@@ -165,6 +169,60 @@ function draft(frames: Array<Frame>): string {
   }
   return [...committed, interim].filter(Boolean).join(" ")
 }
+
+test("Gemini commits timed words before Stop and re-transcribes only the retained WAV tail", async () => {
+  setConfigForTest({
+    transcriptionProvider: "gemini",
+    geminiApiKey: "fixture-gemini",
+  })
+  provider = () => {
+    const audioTranscription =
+      requests.length === 1 ?
+        {
+          text: "Keep going.",
+          words: [
+            { word: "Keep", startOffset: "0s", endOffset: "26s" },
+            { word: "going", startOffset: "28s", endOffset: "30s" },
+          ],
+        }
+      : { text: "going now." }
+    return Response.json({
+      candidates: [{ content: { parts: [{ audioTranscription }] } }],
+    })
+  }
+  const client = await connect("en-IN")
+  client.socket.send(audio(30))
+  await framesReceived(client, 3)
+  expect(client.frames).toEqual([
+    { type: "TranscriptText", data: "Keep" },
+    { type: "TranscriptEndpoint" },
+    { type: "TranscriptInterim", data: "going." },
+  ])
+  expect(JSON.parse(requests[0].body as string)).toMatchObject({
+    generationConfig: {
+      audioTranscriptionConfig: {
+        languageCodes: ["en-IN"],
+        wordTimestamp: true,
+      },
+    },
+  })
+  client.socket.send(audio(1, 2))
+  client.socket.send('{"type":"CloseStream"}')
+  expect((await client.closed).code).toBe(1000)
+  expect(draft(client.frames)).toBe("Keep going now.")
+  const final = JSON.parse(requests[1].body as string) as {
+    contents: Array<{
+      parts: Array<{ inlineData: { data: string; mimeType: string } }>
+    }>
+  }
+  const { data, mimeType } = final.contents[0].parts[0].inlineData
+  expect(mimeType).toBe("audio/wav")
+  const bytes = Buffer.from(data, "base64")
+  expect(bytes.toString("ascii", 0, 4)).toBe("RIFF")
+  expect(bytes.byteLength).toBe(44 + 4 * 32_000)
+  expect(bytes[44]).toBe(1)
+  expect(bytes[44 + 3 * 32_000]).toBe(2)
+})
 
 test("30 seconds of captured audio publishes words before Stop, not at 29 seconds", async () => {
   const client = await connect()
@@ -533,7 +591,7 @@ test("revocation while a periodic request is pending suppresses its result", asy
   ])
 })
 
-test("disconnect aborts periodic work and suppresses queued batches and late words", async () => {
+async function disconnectDuringBatch(): Promise<void> {
   const entered = Promise.withResolvers<RequestInit>()
   const result = Promise.withResolvers<Response>()
   provider = (init) => {
@@ -553,7 +611,23 @@ test("disconnect aborts periodic work and suppresses queued batches and late wor
   await Promise.all([client.closed, aborted])
   expect(request.signal?.aborted).toBe(true)
   result.resolve(Response.json(segmented))
-  await Bun.sleep(10)
+  // Let the in-memory response and its microtask continuations settle.
+  const settled = Promise.withResolvers<undefined>()
+  setImmediate(() => settled.resolve(undefined))
+  await settled.promise
   expect(requests).toHaveLength(1)
   expect(client.frames).toEqual([])
+}
+
+test(
+  "disconnect aborts periodic work and suppresses queued batches and late words",
+  disconnectDuringBatch,
+)
+
+test("disconnect aborts a pending Gemini batch without publishing it", async () => {
+  setConfigForTest({
+    transcriptionProvider: "gemini",
+    geminiApiKey: "fixture-gemini",
+  })
+  await disconnectDuringBatch()
 })

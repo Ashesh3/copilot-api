@@ -3,6 +3,7 @@
 // server-side handlers change shape.
 
 import type { SystemPromptOverride } from "../../../src/lib/system-prompt-overrides"
+import type { TranscriptionProvider } from "../../../src/lib/transcription-models"
 
 export interface Overview {
   activeSessions: number
@@ -538,6 +539,11 @@ export interface ImageRoutingSettingsData {
   imageRoutingModel: string | null
 }
 
+export const transcriptionProviderNames = {
+  groq: "Groq",
+  gemini: "Google Gemini",
+} satisfies Record<TranscriptionProvider, string>
+
 export interface SettingsData
   extends PermissionReviewSettingsData,
     ImageRoutingSettingsData {
@@ -548,6 +554,9 @@ export interface SettingsData
   multiToken: boolean
   sentryEnabled: boolean
   groqEnabled: boolean
+  transcriptionProvider: TranscriptionProvider
+  transcriptionModel: string
+  transcriptionEnabled: boolean
   dataDir: string
   debug: boolean
   verbose: boolean

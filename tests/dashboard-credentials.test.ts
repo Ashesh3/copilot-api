@@ -322,6 +322,42 @@ test("the stored Groq key is masked in status and revealable only with admin CSR
   })
 })
 
+test("Gemini reveal requires CSRF and clearing it cannot erase Groq", async () => {
+  const credential = "fixture-gemini-secret"
+  await request("/groq", "PUT", { apiKey: "fixture-groq-secret" })
+  const saved = await request("/gemini", "PUT", { apiKey: credential })
+  expect(saved.status).toBe(200)
+  expect(await saved.text()).not.toContain(credential)
+  expect((await request("/gemini", "PUT", { apiKey: "" })).status).toBe(200)
+  const denied = await request("/gemini/reveal", "POST", undefined, {
+    "x-copilot-csrf": "",
+  })
+  expect(denied.status).toBe(401)
+  const revealed = await request("/gemini/reveal", "POST")
+  expect(revealed.headers.get("cache-control")).toBe("no-store")
+  expect(await revealed.json()).toMatchObject({ credential })
+  await request("/gemini", "PUT", { clearApiKey: true })
+  expect((await request("/gemini/reveal", "POST")).status).toBe(404)
+  expect(await (await request("/groq/reveal", "POST")).json()).toMatchObject({
+    credential: "fixture-groq-secret",
+  })
+})
+
+test("failed transcription selection rolls back both provider and key", async () => {
+  const before = await (await request("/transcription")).json()
+  fixture.failWrites()
+  const response = await request("/transcription", "PUT", {
+    provider: "gemini",
+    model: "gemini-transcribe-1",
+    apiKey: "fixture-private-unsaved",
+  })
+  fixture.failWrites(false)
+  expect(response.status).toBe(503)
+  expect(await response.text()).not.toContain("fixture-private-unsaved")
+  expect(await (await request("/transcription")).json()).toEqual(before)
+  expect((await request("/gemini/reveal", "POST")).status).toBe(404)
+})
+
 test("storage errors are unavailable, with sanitized response and retained credential", async () => {
   fixture.failWrites()
   const response = await request("/groq", "PUT", { apiKey: "private-unsaved" })

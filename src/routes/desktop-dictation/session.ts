@@ -1,11 +1,11 @@
 import consola from "consola"
 
 import type { RuntimeSnapshot } from "~/lib/storage/types"
-import type { TranscriptionResult } from "~/routes/voice/groq-stt"
+import type { TranscriptionResult } from "~/routes/voice/transcription"
 
 import { withRequestSnapshot } from "~/lib/storage/request-snapshot"
-import { GroqTranscriptionError, transcribe } from "~/routes/voice/groq-stt"
 import { pcmToWav } from "~/routes/voice/pcm-to-wav"
+import { transcribe, TranscriptionError } from "~/routes/voice/transcription"
 
 import type { DictationTicketBinding } from "./tickets"
 
@@ -159,9 +159,10 @@ function transcribeAudio(
   const controller = new AbortController()
   session.transcriptionAbort = controller
   return withRequestSnapshot(options.snapshot, () =>
-    transcribe(pcmToWav(pcm), session.language, {
+    transcribe(pcmToWav(pcm), {
+      language: session.language,
       signal: controller.signal,
-      segmentTimestamps: !options.final,
+      segmentTimestamps: options.final ? undefined : "optional",
     }),
   )
 }
@@ -220,7 +221,7 @@ async function processAudio(ws: DictationSocket): Promise<void> {
   } catch (error) {
     if (isReleased(session)) return
     const diagnostic =
-      error instanceof GroqTranscriptionError ?
+      error instanceof TranscriptionError ?
         {
           category: error.category,
           ...(error.status === undefined ? {} : { status: error.status }),

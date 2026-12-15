@@ -6,6 +6,7 @@ process.env.DATA_DIR = path.resolve(
   import.meta.dir,
   "../.superpowers/test-data/provider-credentials",
 )
+// Load the runtime and its consumers only after isolating their data directory.
 const { createAuthStorageFixture } = await import("./helpers/auth-storage")
 const { setConfigForTest, mergeConfigWithDefaults } = await import(
   "../src/lib/config"
@@ -17,7 +18,7 @@ const { getStorageRuntime } = await import("../src/lib/storage/runtime")
 const { withRequestSnapshot } = await import(
   "../src/lib/storage/request-snapshot"
 )
-const { transcribe } = await import("../src/routes/voice/groq-stt")
+const { transcribe } = await import("../src/routes/voice/transcription")
 const { audioTranscriptionRoutes } = await import(
   "../src/routes/audio-transcriptions/route"
 )

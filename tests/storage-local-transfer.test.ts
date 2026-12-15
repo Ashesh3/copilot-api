@@ -93,6 +93,8 @@ async function seedSource(storage: Storage) {
       "app",
       {
         smallModel: "transfer-model",
+        transcriptionProvider: "gemini",
+        groqModel: "whisper-large-v3",
         extraPrompts: { "transfer-model": "Preserve Unicode 🦉" },
       },
     ],
@@ -141,6 +143,10 @@ async function seedSource(storage: Storage) {
   await providers.setGroqSecret(
     { apiKey: "fixture-groq-transfer-secret" },
     await mutation(storage, "groq.update"),
+  )
+  await providers.setGeminiSecret(
+    { apiKey: "fixture-gemini-transfer-secret" },
+    await mutation(storage, "gemini.update"),
   )
   await createPolicyRepository(storage).upsertIp("192.0.2.42", {
     enabled: true,
@@ -267,9 +273,14 @@ async function verifyRepositories(
     (await createSettingsRepository(storage).loadAll()).find(
       (document) => document.namespace === "app",
     )?.value,
-  ).toMatchObject({ smallModel: "transfer-model" })
+  ).toMatchObject({
+    smallModel: "transfer-model",
+    transcriptionProvider: "gemini",
+    groqModel: "whisper-large-v3",
+  })
   expect(await loadCustomProviderSnapshot(storage)).toMatchObject({
     groqApiKey: "fixture-groq-transfer-secret",
+    geminiApiKey: "fixture-gemini-transfer-secret",
     providers: [
       {
         id: "transfer-provider",

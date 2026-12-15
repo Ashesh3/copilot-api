@@ -108,7 +108,7 @@ function recordingLanguage(url: URL): string | undefined {
         && language.length <= 35
         && /^(?:auto|[a-z]{2,3}(?:-[A-Za-z\d]{2,8}){0,3})$/.test(language)
     ) ?
-      language.split("-", 1)[0]
+      language
     : undefined
 }
 
