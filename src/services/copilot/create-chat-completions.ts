@@ -34,6 +34,7 @@ import { runManagedWebRequest } from "~/services/web/tool-loop"
 import { fitChatCompletionsCompactionPayload } from "./compaction-payload"
 import { classifyCompatibilityRetry } from "./compatibility-retry"
 import { normalizeGeminiToolSchemas } from "./gemini-tool-schema"
+import { recoverChatCompletionsPayload } from "./payload-recovery"
 import { peekFirstStreamEvent } from "./stream-peek"
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -400,11 +401,23 @@ async function retryChatCompatibility(options: {
   }
 }
 
-const prepareChatCompletionsPayload = (
+const prepareChatCompletionsPayload = async (
   payload: ChatCompletionsPayload,
   compaction: boolean | undefined,
-): ChatCompletionsPayload => {
-  if (!compaction) return payload
+  signal?: AbortSignal,
+): Promise<ChatCompletionsPayload> => {
+  if (!compaction) {
+    const recovered = await recoverChatCompletionsPayload(payload, { signal })
+    if (recovered.reduced) {
+      consola.warn("Recovered oversized ordinary ChatCompletions payload", {
+        originalBytes: recovered.originalBytes,
+        finalBytes: recovered.finalBytes,
+        downscaledImages: recovered.downscaledImages,
+        removedHistoricalBinaries: recovered.removedHistoricalBinaries,
+      })
+    }
+    return recovered.payload
+  }
 
   const fitted = fitChatCompletionsCompactionPayload(payload)
   if (fitted.reduced) {
@@ -458,7 +471,11 @@ const dispatchWithImageFallback = async (options: {
     operation: options.operation,
     signal: options.signal,
   })
-  if (response.status !== 413 || !options.headerOptions.vision) {
+  if (
+    response.status !== 413
+    || !options.headerOptions.vision
+    || !options.compaction
+  ) {
     return {
       response,
       payload: options.outboundPayload,
@@ -466,7 +483,9 @@ const dispatchWithImageFallback = async (options: {
     }
   }
 
-  consola.warn("413 Payload Too Large with images, retrying without images")
+  consola.warn(
+    "413 Payload Too Large on compaction with images, retrying without images",
+  )
   if (!consumeExtraSend(options.operation.retryBudget)) {
     return {
       response,
@@ -475,9 +494,10 @@ const dispatchWithImageFallback = async (options: {
     }
   }
   removeImages(options.sourcePayload)
-  const retryPayload = prepareChatCompletionsPayload(
+  const retryPayload = await prepareChatCompletionsPayload(
     options.sourcePayload,
     options.compaction,
+    options.signal,
   )
   const retryHeaderOptions = {
     copilotSessionToken: options.headerOptions.copilotSessionToken,
@@ -632,9 +652,10 @@ async function dispatchChatCompletionsCore(
     normalizedPayload as unknown as Record<string, unknown>,
   )
 
-  const outboundPayload = prepareChatCompletionsPayload(
+  const outboundPayload = await prepareChatCompletionsPayload(
     normalizedPayload,
     options?.compaction,
+    options?.signal,
   )
   const operation: ChatOperationState = {
     routedAccountPin: options?.routedAccountPin ?? {},

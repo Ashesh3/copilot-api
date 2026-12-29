@@ -305,6 +305,7 @@ test("Chat tool results preserve image and PDF blocks through Messages", async (
   expect(calls.at(-1)?.body).toHaveProperty("messages.2.content.0", {
     type: "tool_result",
     tool_use_id: "call_1",
+    cache_control: { type: "ephemeral" },
     content: [
       { type: "text", text: "Screenshot and PDF follow" },
       {

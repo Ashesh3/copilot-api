@@ -12,6 +12,7 @@ export const CAPI_RESPONSES_MAX_REQUEST_BYTES = 32 * 1024 * 1024
 export const RESPONSES_RECOVERY_MARGIN_BYTES = 64 * 1024
 
 export interface ResponsesImageResizeInput {
+  allowJpegFallbackForPng?: boolean
   dataUri: string
   mediaType: string
   signal?: AbortSignal
@@ -277,6 +278,40 @@ const encodeImage = async (options: {
 const outputMediaType = (mediaType: string): string =>
   COPILOT_RESPONSES_IMAGE_MEDIA_TYPES.has(mediaType) ? mediaType : "image/jpeg"
 
+const encodeInitialImage = async (options: {
+  allowJpegFallbackForPng?: boolean
+  bytes: Buffer
+  imageFactory: ResponsesImageFactory
+  mediaType: string
+  targetDataUriBytes: number
+}): Promise<{ encoded: Buffer; encodedMediaType: string }> => {
+  let encodedMediaType = outputMediaType(options.mediaType)
+  let encoded = await encodeImage({
+    bytes: options.bytes,
+    imageFactory: options.imageFactory,
+    mediaType: encodedMediaType,
+  })
+  if (
+    options.allowJpegFallbackForPng
+    && encodedMediaType === "image/png"
+    && Buffer.byteLength(
+      toDataUri(encodedMediaType, encoded.toString("base64")),
+      "utf8",
+    ) > options.targetDataUriBytes
+  ) {
+    const jpegEncoded = await encodeImage({
+      bytes: options.bytes,
+      imageFactory: options.imageFactory,
+      mediaType: "image/jpeg",
+    })
+    if (jpegEncoded.length < encoded.length) {
+      encodedMediaType = "image/jpeg"
+      encoded = jpegEncoded
+    }
+  }
+  return { encoded, encodedMediaType }
+}
+
 export const resizeResponsesImageWithFactory = async (
   input: ResponsesImageResizeInput,
   imageFactory: ResponsesImageFactory,
@@ -295,12 +330,15 @@ export const resizeResponsesImageWithFactory = async (
     const metadata = await source.metadata()
     input.signal?.throwIfAborted()
 
-    const encodedMediaType = outputMediaType(input.mediaType)
-    let encoded = await encodeImage({
+    const initial = await encodeInitialImage({
+      allowJpegFallbackForPng: input.allowJpegFallbackForPng,
       bytes,
       imageFactory,
-      mediaType: encodedMediaType,
+      mediaType: input.mediaType,
+      targetDataUriBytes: input.targetDataUriBytes,
     })
+    const { encodedMediaType } = initial
+    let { encoded } = initial
     for (let attempt = 0; attempt < 8; attempt += 1) {
       input.signal?.throwIfAborted()
       const candidate = toDataUri(encodedMediaType, encoded.toString("base64"))

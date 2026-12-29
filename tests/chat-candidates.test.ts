@@ -270,7 +270,13 @@ describe("Chat endpoint candidates", () => {
       },
       {
         role: "user",
-        content: "[Unpaired tool result]\nsecond result",
+        content: [
+          {
+            type: "text",
+            text: "[Unpaired tool result]\nsecond result",
+            cache_control: { type: "ephemeral" },
+          },
+        ],
       },
     ])
   })
@@ -334,6 +340,7 @@ describe("Chat endpoint candidates", () => {
             type: "tool_result",
             tool_use_id: "call_a",
             content: "late result",
+            cache_control: { type: "ephemeral" },
           },
         ],
       },

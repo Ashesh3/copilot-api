@@ -19,6 +19,7 @@ import { omitConfiguredReasoningEffort } from "~/lib/reasoning-effort-omission"
 import { state } from "~/lib/state"
 import {
   claimCompatibilityRetry,
+  consumeExtraSend,
   createRetryBudget,
   PRE_HEADER_MAX_DELAY_SECONDS,
 } from "~/services/copilot/transport-retry"
@@ -48,6 +49,13 @@ import {
   serializeAnthropicMessagesRequest,
   validateAnthropicRequestHeaderOptions,
 } from "./messages-contract"
+import {
+  CAPI_MESSAGES_MAX_REQUEST_BYTES,
+  hasAnthropicInlineBinary,
+  nextAnthropicPartnerLimit,
+  recoverAnthropicMessagesPayload,
+  serializedJsonBytes,
+} from "./payload-recovery"
 import {
   createThinkingStreamRecorder,
   foreignThinkingProducers,
@@ -369,22 +377,90 @@ function omitRefusedExtendedCacheTtl(
   return adapted
 }
 
-async function dispatchAnthropicMessages(
+async function dispatchAnthropicWithSizeRecovery(
   options: AnthropicDispatchOptions,
-  reportProcessedPayload: (payload: Record<string, unknown>) => void,
-): Promise<CreateAnthropicMessagesReturn> {
-  const { preparedBody, stream } = options
+  initialBody: Record<string, unknown>,
+): Promise<AnthropicAttempt> {
+  let activeBody = initialBody
+  let currentLimit = CAPI_MESSAGES_MAX_REQUEST_BYTES
+  let attempt: AnthropicAttempt = {
+    body: activeBody,
+    ...(await dispatchAnthropicAttempt(options, activeBody, false)),
+  }
 
-  const fitted =
-    options.options?.compaction ?
-      fitAnthropicCompactionPayload(preparedBody)
-    : null
+  while (
+    attempt.response.status === 413
+    && !options.options?.compaction
+    && hasAnthropicInlineBinary(activeBody)
+  ) {
+    const requestBytes = serializedJsonBytes(activeBody)
+    const nextLimit = nextAnthropicPartnerLimit(requestBytes, currentLimit)
+    if (
+      nextLimit === undefined
+      || !options.options?.retryBudget
+      || !consumeExtraSend(options.options.retryBudget)
+    ) {
+      break
+    }
+    const recovered = await recoverAnthropicMessagesPayload(activeBody, {
+      maxBytes: nextLimit,
+      signal: options.options.signal,
+    })
+    if (!recovered.reduced) break
+    consola.warn("Recovered oversized native Messages payload after 413", {
+      originalBytes: recovered.originalBytes,
+      finalBytes: recovered.finalBytes,
+      targetLimitBytes: nextLimit,
+      downscaledImages: recovered.downscaledImages,
+      removedHistoricalBinaries: recovered.removedHistoricalBinaries,
+    })
+    void attempt.response.body?.cancel().catch(() => undefined)
+    activeBody = recovered.payload
+    currentLimit = nextLimit
+    attempt = {
+      body: activeBody,
+      ...(await dispatchAnthropicAttempt(options, activeBody, true)),
+    }
+  }
+
+  return await retryAnthropicCompatibility(options, attempt)
+}
+
+async function prepareAnthropicDispatchBody(
+  options: AnthropicDispatchOptions,
+): Promise<Record<string, unknown>> {
+  const { preparedBody } = options
+  let baseBody: Record<string, unknown>
+
+  if (options.options?.compaction) {
+    const fitted = fitAnthropicCompactionPayload(preparedBody)
+    if (fitted.reduced) {
+      consola.warn("Reduced oversized native Messages compaction payload", {
+        originalBytes: fitted.originalBytes,
+        finalBytes: fitted.finalBytes,
+        omittedBinaryBlocks: fitted.omittedBinaryBlocks,
+        truncatedToolOutputBytes: fitted.truncatedToolOutputBytes,
+      })
+    }
+    baseBody = fitted.payload
+  } else {
+    const recovered = await recoverAnthropicMessagesPayload(preparedBody, {
+      signal: options.options?.signal,
+    })
+    if (recovered.reduced) {
+      consola.warn("Recovered oversized ordinary native Messages payload", {
+        originalBytes: recovered.originalBytes,
+        finalBytes: recovered.finalBytes,
+        downscaledImages: recovered.downscaledImages,
+        removedHistoricalBinaries: recovered.removedHistoricalBinaries,
+      })
+    }
+    baseBody = recovered.payload
+  }
+
   const body = rewriteLearnedForeignThinking(
     omitRefusedExtendedCacheTtl(
-      omitLearnedDisabledThinking(
-        fitted?.payload ?? preparedBody,
-        options.modelId,
-      ),
+      omitLearnedDisabledThinking(baseBody, options.modelId),
       copilotAccountScope(
         options.options?.routedAccountPin?.accountId
           ?? getSelectedRoutedAccountId(),
@@ -392,23 +468,20 @@ async function dispatchAnthropicMessages(
     ),
   )
   omitConfiguredReasoningEffort("messages", body, [options.modelId])
-  if (fitted?.reduced) {
-    consola.warn("Reduced oversized native Messages compaction payload", {
-      originalBytes: fitted.originalBytes,
-      finalBytes: fitted.finalBytes,
-      omittedBinaryBlocks: fitted.omittedBinaryBlocks,
-      truncatedToolOutputBytes: fitted.truncatedToolOutputBytes,
-    })
-  }
+  return body
+}
+
+async function dispatchAnthropicMessages(
+  options: AnthropicDispatchOptions,
+  reportProcessedPayload: (payload: Record<string, unknown>) => void,
+): Promise<CreateAnthropicMessagesReturn> {
+  const { stream } = options
+  const body = await prepareAnthropicDispatchBody(options)
 
   // A compatibility resend carries the same logical request: Intercept
   // replays the operator's approval and holds only the settled response.
   const attempt = await interceptLogicalSend(
-    async () =>
-      await retryAnthropicCompatibility(options, {
-        body,
-        ...(await dispatchAnthropicAttempt(options, body, false)),
-      }),
+    async () => await dispatchAnthropicWithSizeRecovery(options, body),
   )
   const { body: activeBody, response } = attempt
   const source: ThinkingSource = {

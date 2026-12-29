@@ -14,6 +14,7 @@ import {
   type EndpointRouteDecision,
   type EndpointRouteFailure,
   getModelEndpointSupport,
+  isAnthropicModel,
   selectCopilotEndpoint,
 } from "~/lib/endpoint-routing"
 import { inspectHttpError, isAbortError, isHTTPError } from "~/lib/error"
@@ -50,6 +51,10 @@ import {
   isResponsesWebSearchFunctionTool,
   isWebSearchToolType,
 } from "~/services/copilot/mcp-web-search"
+import {
+  CAPI_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
+  serializedJsonBytes,
+} from "~/services/copilot/payload-recovery"
 
 import {
   chatCompletionsToResponses,
@@ -105,51 +110,85 @@ export function selectChatUpstreamEndpoint(options: {
   const messagesPreserveFiles = !messagesCheck.blockers.some((blocker) =>
     blocker.startsWith("file_source:"),
   )
-  const anthropicModel = modelIsAnthropic(selectedModel)
-  const prefersMessages = payloadPrefersMessages({
-    hasDocumentParts,
-    hasFileParts,
-    messagesPreserveFiles,
-    payload,
-  })
+  const anthropicModel = isAnthropicModel(selectedModel)
+  const payloadExceedsChatLimit =
+    serializedJsonBytes(payload) >= CAPI_CHAT_COMPLETIONS_MAX_REQUEST_BYTES
+  const prefersMessages =
+    payloadPrefersMessages({
+      hasDocumentParts,
+      hasFileParts,
+      messagesPreserveFiles,
+      payload,
+    })
+    || (anthropicModel && support.messages)
   const prefersResponses =
     payloadHasResponsesNativeTool(payload)
     || payloadHasOpenAiReasoningState(payload)
     || (hasFileParts && !messagesPreserveFiles)
+    || (payloadExceedsChatLimit && !anthropicModel)
+  const candidates = orderLegacyChatCandidates({
+    anthropicModel,
+    chatCheck,
+    messagesCheck,
+    payloadExceedsChatLimit,
+    prefersMessages,
+    prefersResponses,
+    responsesCheck,
+  })
+
+  return selectCopilotEndpoint({ source: "chat", support, candidates })
+}
+
+function orderLegacyChatCandidates(options: {
+  anthropicModel: boolean
+  chatCheck: ReturnType<typeof checkChatNativeRequirements>
+  messagesCheck: ReturnType<typeof checkChatToMessagesTranslation>
+  payloadExceedsChatLimit: boolean
+  prefersMessages: boolean
+  prefersResponses: boolean
+  responsesCheck: ReturnType<typeof checkChatToResponsesTranslation>
+}) {
+  const payloadRequirementReason = "payload_requirement" as const
+  const unavailableReason = "endpoint_unavailable" as const
   const chatCandidate = {
     endpoint: "/chat/completions" as const,
-    reason: "endpoint_unavailable" as const,
-    check: chatCheck,
+    reason: unavailableReason,
+    check: options.chatCheck,
   }
-  const payloadRequirementReason = "payload_requirement" as const
   const messagesCandidate = {
     endpoint: "/v1/messages" as const,
     reason:
-      prefersMessages ?
+      options.prefersMessages || options.payloadExceedsChatLimit ?
         payloadRequirementReason
-      : ("endpoint_unavailable" as const),
-    check: messagesCheck,
+      : unavailableReason,
+    check: options.messagesCheck,
   }
   const responsesCandidate = {
     endpoint: "/responses" as const,
     reason:
-      prefersResponses || prefersMessages ?
+      (
+        options.prefersResponses
+        || options.prefersMessages
+        || options.payloadExceedsChatLimit
+      ) ?
         payloadRequirementReason
-      : ("endpoint_unavailable" as const),
-    check: responsesCheck,
+      : unavailableReason,
+    check: options.responsesCheck,
   }
 
-  let candidates =
-    anthropicModel ?
-      [chatCandidate, messagesCandidate, responsesCandidate]
+  if (options.prefersMessages && options.anthropicModel) {
+    return [messagesCandidate, responsesCandidate, chatCandidate]
+  }
+  if (
+    options.prefersResponses
+    || options.prefersMessages
+    || options.payloadExceedsChatLimit
+  ) {
+    return [responsesCandidate, messagesCandidate, chatCandidate]
+  }
+  return options.anthropicModel ?
+      [messagesCandidate, chatCandidate, responsesCandidate]
     : [chatCandidate, responsesCandidate, messagesCandidate]
-  if (prefersMessages && anthropicModel) {
-    candidates = [messagesCandidate, responsesCandidate, chatCandidate]
-  } else if (prefersResponses || prefersMessages) {
-    candidates = [responsesCandidate, messagesCandidate, chatCandidate]
-  }
-
-  return selectCopilotEndpoint({ source: "chat", support, candidates })
 }
 
 function payloadPrefersMessages(options: {
@@ -165,18 +204,6 @@ function payloadPrefersMessages(options: {
     || (options.payload.thinking_budget !== undefined
       && options.payload.thinking_budget !== null)
   )
-}
-
-function modelIsAnthropic(selectedModel: Model | undefined): boolean {
-  const vendor =
-    typeof selectedModel?.vendor === "string" ?
-      selectedModel.vendor.trim().toLowerCase()
-    : ""
-  if (vendor) return vendor === "anthropic"
-
-  const family = selectedModel?.capabilities.family.trim().toLowerCase()
-  if (family) return family.startsWith("claude")
-  return selectedModel?.id.toLowerCase().startsWith("claude-") ?? false
 }
 
 export function recordChatEndpointFallback(
