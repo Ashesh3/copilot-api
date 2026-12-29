@@ -15,9 +15,14 @@ import type {
 import {
   createEvaluatedTranslationCheck,
   getModelEndpointSupport,
+  isAnthropicModel,
   selectEvaluatedCopilotCandidate,
 } from "~/lib/endpoint-routing"
 import { rewriteUnsupportedAssistantPrefill } from "~/services/copilot/create-chat-completions"
+import {
+  CAPI_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
+  serializedJsonBytes,
+} from "~/services/copilot/payload-recovery"
 import { normalizeResponsesAttachmentsForDispatch } from "~/services/copilot/responses-attachments"
 
 import { createResponsesAttachmentCache } from "./attachment-cache"
@@ -117,8 +122,13 @@ export async function prepareResponsesCandidates(
   structuredClone(options.preservedSource.source)
   const ordered: Array<ResponsesEndpointCandidate> = []
   if (support.responses) ordered.push(native)
-  if (chat) ordered.push(chat)
-  if (messages) ordered.push(messages)
+  if (isAnthropicModel(options.selectedModel)) {
+    if (messages) ordered.push(messages)
+    if (chat) ordered.push(chat)
+  } else {
+    if (chat) ordered.push(chat)
+    if (messages) ordered.push(messages)
+  }
   return { native, chat, messages, ordered }
 }
 
@@ -143,8 +153,12 @@ export function selectResponsesCandidate(options: {
         )
       )
     })
+  const chatExceedsLimit =
+    options.candidates.chat !== undefined
+    && serializedJsonBytes(options.candidates.chat.payload)
+      >= CAPI_CHAT_COMPLETIONS_MAX_REQUEST_BYTES
   const ordered =
-    hasFileAttachment ?
+    hasFileAttachment || chatExceedsLimit ?
       [...options.candidates.ordered].sort((left, right) => {
         const priority = {
           "/responses": 0,

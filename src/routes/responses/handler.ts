@@ -1157,6 +1157,7 @@ const handleResponsesInner = async (
       reportResponsesEndpointFallback(c, candidate.payload.model, decision)
       setRequestContext(c, { provider: "Responses→ChatCompletions" })
       return await handleWithChatCompletions(c, candidate.payload, {
+        compaction: isResponsesCompactionRequest(payload),
         compactionTrigger: hasCompactionTrigger(payload),
         requestedModel,
         copilotSessionToken,
@@ -2964,6 +2965,8 @@ export const handleWithChatCompletions = async (
   options: {
     /** Buffer upstream while preserving the client's JSON or SSE response. */
     bufferResponse?: boolean
+    /** Preserve Codex compaction fitting on ChatCompletions fallback. */
+    compaction?: boolean
     /** Answer a Codex `compaction_trigger` with one compaction item. */
     compactionTrigger?: boolean
     completionFactory?: ResponsesChatCompletionFactory
@@ -2982,6 +2985,7 @@ export const handleWithChatCompletions = async (
       const result = await createChatCompletionsWithProcessedPayload(payload, {
         allowCompatibilityRetry: factoryOptions.allowCompatibilityRetry,
         candidatePrepared: true,
+        compaction: options.compaction,
         copilotSessionToken: options.copilotSessionToken,
         // Keep translated agent tasks agent-originated; ordinary user requests
         // still auto-detect agent-origin tool-result followups after web search.

@@ -32,8 +32,12 @@ import {
   parseDataUri,
   toDataUri,
 } from "~/lib/attachments"
-import { createEvaluatedTranslationCheck } from "~/lib/endpoint-routing"
+import {
+  createEvaluatedTranslationCheck,
+  isAnthropicModel,
+} from "~/lib/endpoint-routing"
 import { getUnsupportedRequestParameters } from "~/lib/model-settings"
+import { markPromptCacheBreakpoints } from "~/routes/messages/prompt-cache"
 import { rewriteUnsupportedAnthropicPrefill } from "~/services/copilot/anthropic-prefill"
 import { addPromptCaching } from "~/services/copilot/copilot-client"
 import { rewriteUnsupportedAssistantPrefill } from "~/services/copilot/create-chat-completions"
@@ -1256,6 +1260,7 @@ async function adaptChatToMessages(
       }
     }
   }
+  markPromptCacheBreakpoints(payload)
   const candidate = createCandidate({
     endpoint: "/v1/messages",
     payload,
@@ -1328,12 +1333,7 @@ export function orderPreparedChatCandidates(options: {
   readonly source: PreparedChatCompletionsSource
 }): ReadonlyArray<ChatEndpointCandidate> {
   const { candidates, selectedModel, source } = options
-  const vendor = selectedModel?.vendor?.trim().toLowerCase()
-  const family = selectedModel?.capabilities.family.trim().toLowerCase()
-  const anthropic =
-    vendor ? vendor === "anthropic"
-    : family ? family.startsWith("claude")
-    : (selectedModel?.id.toLowerCase().startsWith("claude-") ?? false)
+  const anthropic = isAnthropicModel(selectedModel)
   const messagesPreferred =
     source.messages.some(
       (message) =>
@@ -1366,7 +1366,7 @@ export function orderPreparedChatCandidates(options: {
       [candidates.messages, candidates.responses, candidates.chat]
     : responsesPreferred || messagesPreferred ?
       [candidates.responses, candidates.messages, candidates.chat]
-    : anthropic ? [candidates.chat, candidates.messages, candidates.responses]
+    : anthropic ? [candidates.messages, candidates.chat, candidates.responses]
     : [candidates.chat, candidates.responses, candidates.messages]
   return preferred.filter(
     (candidate): candidate is ChatEndpointCandidate => candidate !== undefined,

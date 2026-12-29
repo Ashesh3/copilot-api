@@ -174,3 +174,37 @@ test("shares same-mode attachment promises while separating PDF expectation", as
   expect(JSON.stringify(candidates.messages?.payload)).toContain("AQID")
   expect(JSON.stringify(source)).toContain(attachment)
 })
+
+test("prefers Messages over Chat for Anthropic models on Responses fallback", async () => {
+  const source = {
+    source: {
+      model: "claude-opus-5.6",
+      input: [{ type: "message", role: "user", content: "hello" }],
+      store: false,
+    },
+    normalizationClasses: [],
+  }
+  const anthropicModel = {
+    ...selectedModel,
+    id: "claude-opus-5.6",
+    vendor: "Anthropic",
+    supported_endpoints: ["/v1/messages", "/chat/completions"],
+    capabilities: {
+      ...selectedModel.capabilities,
+      family: "claude-opus",
+    },
+  }
+  const candidates = await prepareResponsesCandidates({
+    preservedSource: source,
+    adaptationSource: source.source,
+    nativeBody: { body: source.source, normalizationClasses: [] },
+    selectedModel: anthropicModel,
+  })
+
+  const selection = selectResponsesCandidate({
+    candidates,
+    selectedModel: anthropicModel,
+  })
+  if ("code" in selection) throw new Error("selection unexpectedly failed")
+  expect(selection.candidate.endpoint).toBe("/v1/messages")
+})

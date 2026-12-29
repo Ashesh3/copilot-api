@@ -261,12 +261,74 @@ export function createEvaluatedTranslationCheck(
   })
 }
 
+export function isAnthropicModel(
+  model: Pick<Model, "capabilities" | "id" | "vendor"> | undefined,
+): boolean {
+  const vendor =
+    typeof model?.vendor === "string" ? model.vendor.trim().toLowerCase() : ""
+  if (vendor) return vendor === "anthropic"
+
+  const family = model?.capabilities.family.trim().toLowerCase()
+  if (family) return family.startsWith("claude")
+  return model?.id.toLowerCase().startsWith("claude-") ?? false
+}
+
+function collectTranslationBlockers(
+  candidates: ReadonlyArray<EvaluatedEndpointCandidate>,
+  support: ModelEndpointSupport,
+): Array<TranslationFindingClass> {
+  const blockers: Array<TranslationFindingClass> = []
+  const seen = new Set<TranslationFindingClass>()
+  for (const evaluatedCandidate of candidates) {
+    if (!endpointEnabled(support, evaluatedCandidate.endpoint)) continue
+    for (const finding of evaluatedCandidate.check.findings) {
+      if (finding.severity !== "fatal" || seen.has(finding.class)) continue
+      seen.add(finding.class)
+      blockers.push(finding.class)
+    }
+  }
+  return blockers
+}
+
+function selectPreferredCandidate<
+  Candidate extends EvaluatedEndpointCandidate,
+>(options: {
+  readonly preferred: ReadonlyArray<Candidate>
+  readonly native: Candidate | undefined
+  readonly preferredEndpoint: CopilotInferenceEndpoint | undefined
+  readonly hasPayloadRequirement: boolean
+}): Candidate | undefined {
+  if (options.hasPayloadRequirement || !options.preferredEndpoint)
+    return undefined
+  const minCost = options.preferred.reduce(
+    (best, current) => Math.min(best, current.check.cost),
+    Number.POSITIVE_INFINITY,
+  )
+  const losesAttachment = (candidate: Candidate): boolean =>
+    candidate.check.findings.some(
+      (finding) =>
+        finding.class === "attachment" && finding.severity === "omitted",
+    )
+  const hasOmittedFinding = (candidate: Candidate): boolean =>
+    candidate.check.findings.some((finding) => finding.severity === "omitted")
+  return options.preferred.find(
+    (candidate) =>
+      candidate.endpoint === options.preferredEndpoint
+      && candidate.check.cost <= minCost
+      && (!options.native
+        || (!hasOmittedFinding(candidate)
+          && (!losesAttachment(candidate) || losesAttachment(options.native)))),
+  )
+}
+
 export function selectEvaluatedCopilotCandidate<
   Candidate extends EvaluatedEndpointCandidate,
 >(options: {
   readonly source: ClientDialect
   readonly support: ModelEndpointSupport
   readonly candidates: ReadonlyArray<Candidate>
+  readonly preferredEndpoint?: CopilotInferenceEndpoint
+  readonly nativePayloadExceedsLimit?: boolean
 }): EvaluatedEndpointSelection<Candidate> | EndpointRouteFailure {
   const eligible = options.candidates.filter(
     (candidate) =>
@@ -294,12 +356,24 @@ export function selectEvaluatedCopilotCandidate<
     native && losesAttachment(native) ?
       eligible.filter((candidate) => !losesAttachment(candidate))
     : []
+  const higherCeilingCandidates =
+    native && options.nativePayloadExceedsLimit ?
+      eligible.filter((candidate) => candidate.endpoint !== nativeEndpoint)
+    : []
   let preferred = eligible
+  if (higherCeilingCandidates.length > 0) preferred = higherCeilingCandidates
   if (attachmentPreserving.length > 0) preferred = attachmentPreserving
   if (reasoningPreserving.length > 0) preferred = reasoningPreserving
   const hasPayloadRequirement = preferred !== eligible
+  const preferredRoute = selectPreferredCandidate({
+    preferred,
+    native,
+    preferredEndpoint: options.preferredEndpoint,
+    hasPayloadRequirement,
+  })
   const candidate =
-    (hasPayloadRequirement ? undefined : native)
+    preferredRoute
+    ?? (hasPayloadRequirement ? undefined : native)
     ?? preferred.reduce<Candidate | undefined>((selected, current) => {
       if (!selected || current.check.cost < selected.check.cost) return current
       return selected
@@ -308,7 +382,9 @@ export function selectEvaluatedCopilotCandidate<
   if (candidate) {
     const translated = candidate.endpoint !== nativeEndpoint
     const translatedReason =
-      hasPayloadRequirement ? "payload_requirement" : candidate.reason
+      hasPayloadRequirement || preferredRoute ?
+        "payload_requirement"
+      : candidate.reason
     return {
       candidate,
       decision: {
@@ -320,18 +396,8 @@ export function selectEvaluatedCopilotCandidate<
     }
   }
 
-  const blockers: Array<string> = []
-  const seen = new Set<TranslationFindingClass>()
-  for (const evaluatedCandidate of options.candidates) {
-    if (!endpointEnabled(options.support, evaluatedCandidate.endpoint)) continue
-    for (const finding of evaluatedCandidate.check.findings) {
-      if (finding.severity !== "fatal" || seen.has(finding.class)) continue
-      seen.add(finding.class)
-      blockers.push(finding.class)
-    }
-  }
   return {
-    blockers,
+    blockers: collectTranslationBlockers(options.candidates, options.support),
     code: "endpoint_translation_unsupported",
     source: options.source,
   }

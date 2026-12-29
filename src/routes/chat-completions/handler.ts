@@ -32,6 +32,7 @@ import {
 } from "~/lib/custom-providers"
 import {
   getModelEndpointSupport,
+  isAnthropicModel,
   selectEvaluatedCopilotCandidate,
 } from "~/lib/endpoint-routing"
 import {
@@ -86,6 +87,10 @@ import {
 } from "~/services/copilot/create-chat-completions"
 import { isChatWebSearchFunctionTool } from "~/services/copilot/mcp-web-search"
 import { canonicalizeAnthropicBeta } from "~/services/copilot/messages-contract"
+import {
+  CAPI_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
+  serializedJsonBytes,
+} from "~/services/copilot/payload-recovery"
 
 import type { NativeMessagesRequestOptions } from "../messages/native-handler"
 
@@ -358,10 +363,20 @@ async function handleCompletionInner(
     selectedModel,
     source: routableSource,
   })
+  const support = getModelEndpointSupport(selectedModel)
+  const nativePayloadExceedsLimit =
+    candidates.chat !== undefined
+    && serializedJsonBytes(candidates.chat.payload)
+      >= CAPI_CHAT_COMPLETIONS_MAX_REQUEST_BYTES
   const selection = selectEvaluatedCopilotCandidate({
     candidates: orderedCandidates,
+    nativePayloadExceedsLimit,
+    preferredEndpoint:
+      isAnthropicModel(selectedModel) && support.messages ?
+        "/v1/messages"
+      : undefined,
     source: "chat",
-    support: getModelEndpointSupport(selectedModel),
+    support,
   })
   if ("code" in selection) throw createEndpointTranslationError(selection)
   const { candidate, decision } = selection

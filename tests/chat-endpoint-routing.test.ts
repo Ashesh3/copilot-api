@@ -264,13 +264,13 @@ const routeCases: Array<RouteCase> = [
     name: "prefers Messages for signed Anthropic reasoning",
     endpoints: ["/chat/completions", "/v1/messages", "/responses"],
     signedReasoning: true,
-    expected: "/chat/completions",
+    expected: "/v1/messages",
   },
   {
     name: "prefers Messages for an Anthropic thinking budget",
     endpoints: ["/chat/completions", "/v1/messages", "/responses"],
     thinkingBudget: true,
-    expected: "/chat/completions",
+    expected: "/v1/messages",
   },
   {
     name: "prefers Responses for encrypted OpenAI reasoning",
@@ -1013,6 +1013,98 @@ test("selects the remaining lossless advertised translation", () => {
     target: "/responses",
     translated: true,
   })
+})
+
+test("routes Anthropic dual-endpoint Chat Completions requests to Messages with prompt cache breakpoints", async () => {
+  installModel({
+    id: "claude-opus-5.6",
+    vendor: "Anthropic",
+    family: "claude-opus",
+    supported_endpoints: ["/v1/messages", "/chat/completions"],
+  })
+
+  const response = await seedProtocolDatabase().then(() =>
+    server.request("/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${PROTOCOL_GATEWAY_KEY}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "claude-opus-5.6",
+        stream: false,
+        messages: [
+          { role: "system", content: "You are concise." },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "looks good?" },
+              {
+                type: "image_url",
+                image_url: {
+                  url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    }),
+  )
+
+  expect(response.status).toBe(200)
+  expect(lastUpstreamPath).toBe("/v1/messages")
+  expect(lastUpstreamPayload).toMatchObject({
+    system: [
+      {
+        type: "text",
+        text: "You are concise.",
+        cache_control: { type: "ephemeral" },
+      },
+    ],
+  })
+  const messages = lastUpstreamPayload?.messages as Array<{
+    content: Array<{ cache_control?: { type: string } }>
+  }>
+  expect(messages[0]?.content.at(-1)?.cache_control).toEqual({
+    type: "ephemeral",
+  })
+})
+
+test("upgrades non-Anthropic Chat payloads over 5 MiB to Responses when advertised", async () => {
+  installModel({
+    id: "gpt-dual",
+    vendor: "openai",
+    family: "gpt",
+    supported_endpoints: ["/chat/completions", "/responses"],
+  })
+
+  const oversizedImage = `data:image/png;base64,${"A".repeat(5 * 1024 * 1024)}`
+  const response = await seedProtocolDatabase().then(() =>
+    server.request("/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${PROTOCOL_GATEWAY_KEY}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "gpt-dual",
+        stream: false,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "inspect" },
+              { type: "image_url", image_url: { url: oversizedImage } },
+            ],
+          },
+        ],
+      }),
+    }),
+  )
+
+  expect(response.status).toBe(200)
+  expect(lastUpstreamPath).toBe("/responses")
 })
 
 function installModel(options: {
